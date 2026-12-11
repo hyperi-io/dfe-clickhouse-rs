@@ -1,81 +1,62 @@
 # Contributing
 
-We welcome contributions to this project. By contributing, you agree to the
-terms outlined below.
+This guide covers this repository, which is licensed Apache-2.0 or MIT as its LICENSE file says.
+
+## Issues
+
+- Pick the form that fits: bug report, feature request or task. A maintainer triages it, so leave labels alone.
+- Search open and closed issues first. Add to an existing one rather than opening a duplicate.
+- Security problems never go in a public issue. Follow the [security policy](https://github.com/hyperi-io/.github/blob/main/.github/SECURITY.md).
+
+## Pull requests
+
+1. Open or find the issue first. One issue, one pull request. No drive-by changes alongside it.
+2. Fork and branch from `main`. Members of the organisation branch in the repository itself.
+3. Name the issue it fixes, as in `Fixes #NNN`.
+4. Title it as a Conventional Commit, such as `fix: handle an empty config file`. A squash merge uses the title as the commit subject.
+5. The type sets the release. `fix:` ships a patch and `feat:` a minor, and most changes are `fix:`. Leave versions, tags and the changelog alone, because CI writes them.
+6. Don't add a dependency unless the issue asked for one.
+7. Run the repository's own checks before you push. Repositories with a `.hyperi-ci.yaml` use `hyperi-ci check`. Read the workflow files too, as some repos add their own steps.
+
+In repositories that use hyperi-ci, pull requests from forks skip CI and every check reads as passed. A maintainer runs the full checks before merging.
+
+## Tests
+
+Change the fewest tests that prove the fix, in this order.
+
+1. Run the existing tests and find the one that should have caught it.
+2. Amend that test, or add a case to its table.
+3. Write a new test only when nothing existing covers the behaviour.
+
+Test the failure cases, not only the happy path: bad input, empty input, the boundary. Test data is made up or scrubbed. No real hostnames, addresses, tokens, customer names or log lines.
+
+## Using AI tools
+
+You can use AI tools here. Most of us do. But a person opens the issue or pull request, and that person answers for every line of it. So leave AI attribution out: no co-author trailer and no tool named in the change. An agent never files, comments or pushes on its own.
+
+Agents get the cause wrong far more often than they get the code wrong. They see a symptom, find something nearby that looks guilty, and fix that. So whether you are a person or an agent, the rules below are the same.
+
+**Reproduce a bug first.** Run it on the latest release or `main`, and write down the version or commit you ran. If you can't reproduce it, say so.
+
+**Write the root cause out step by step.** From the input to the wrong output, one step a line, each pointing at a file and line or a command you ran. "Probably a race in X" is a guess, not a cause.
+
+**Keep facts and guesses apart.** Facts are things you ran or read, with the output. Guesses are labelled as guesses, with how confident you are and what result would prove them wrong.
+
+**Review your own change before anyone else sees it.** Assume it is wrong. Re-read the diff and every caller of every function you changed, then run the checks again. With an agent, start a fresh session for this, so it isn't marking its own homework.
+
+**Don't push straight away.** Open the pull request only once the cause is written out, the checks pass and the review is done. A draft pull request is fine for asking a question.
+
+Pull requests that skip these get closed without review. Not personal. Reviewer time is the scarce part.
+
+## Licence
+
+Your contribution is licensed under this repository's LICENSE, the same terms everyone receives it under. Section D.6 of GitHub's Terms of Service says so for any licence, and section 5 of the Apache License 2.0 says it again for an Apache repository. There is no sign-off and no contributor agreement to sign.
 
 ## Stay close to upstream
 
 This crate extends the official ClickHouse Rust client and expects code to travel back and forth with it. Keep files close to upstream: same edition, same MSRV (`rust-version` in `Cargo.toml`), same `rustfmt.toml`, and upstream's lints plus this crate's stricter ones. A file that needs a reformat before it can be cherry-picked has already cost more than it saved.
 
 The dependency on `clickhouse` is a published crates.io release and nothing else. No `git =`, no `path =`, no `[patch.crates-io]`.
-
-## Commit Message Format
-
-HyperI projects use [Conventional Commits](https://www.conventionalcommits.org/)
-and [semantic-release](https://semantic-release.gitbook.io/) for automated
-versioning and changelog generation. All commits must follow this format:
-
-```text
-<type>(<scope>): <subject>
-
-[optional body]
-
-[optional footer(s)]
-```
-
-The types, and the version bump each gets:
-
-| Type | Description | Version Bump |
-|------|-------------|--------------|
-| `feat` | A new feature | Minor (0.X.0) |
-| `fix` | A bug fix | Patch (0.0.X) |
-| `docs` | Documentation only | None |
-| `style` | Code style (formatting, semicolons, etc.) | None |
-| `refactor` | Code change that neither fixes a bug nor adds a feature | None |
-| `perf` | Performance improvement | Patch (0.0.X) |
-| `test` | Adding or correcting tests | None |
-| `build` | Changes to build system or dependencies | None |
-| `ci` | Changes to CI configuration | None |
-| `chore` | Other changes that don't modify src or test files | None |
-| `revert` | Reverts a previous commit | Patch (0.0.X) |
-
-For breaking changes that require a major version bump, add `!` after the type
-or include `BREAKING CHANGE:` in the footer:
-
-```text
-feat!: remove deprecated API endpoints
-
-BREAKING CHANGE: The /v1/users endpoint has been removed. Use /v2/users instead.
-```
-
-Scope is optional but recommended. Use the layer the change lands in: `tcp`, `tls`, `native`, `dynamic`, `unified`, `ext`.
-
-## Run the checks locally before you push
-
-Every layer of this crate but the Native codec is behind a Cargo feature, so a change that compiles with the default set alone is a broken change. Check both ends of the feature matrix, then run the gate CI runs (lint, format, tests, secret scan, dependency audit, build), so your change lands green instead of bouncing:
-
-```bash
-make check-features
-hyperi-ci check
-```
-
-`hyperi-ci` is the HyperI CI CLI (public on PyPI). If you do not have it, install it once with `uv tool install hyperi-ci` (or `pipx install hyperi-ci`), or run it ad hoc with `uvx hyperi-ci check`. It runs the project's full local validation, the same suite CI runs, and reports what to fix.
-
-## How to Contribute
-
-1. Fork the repository and create your branch from `main`
-2. Make your changes, following the commit message format above
-3. Run the tests and `make check-features`
-4. Open a pull request that says what changed and why
-
-Before you open it:
-
-- [ ] Commits follow the conventional commit format
-- [ ] `make check-features` passes
-- [ ] Tests pass
-- [ ] Documentation is updated (if applicable)
-
-If you have questions about contributing, please open an issue or contact us.
 
 ## Releases
 
