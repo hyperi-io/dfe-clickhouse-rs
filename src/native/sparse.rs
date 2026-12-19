@@ -15,65 +15,33 @@ use crate::native::io::ClickHouseRead;
 /// End-of-granule marker (bit 62). When set, this is the final `VarUInt` in the offsets stream.
 pub(crate) const END_OF_GRANULE_FLAG: u64 = 1 << 62;
 
-/// State for sparse deserialization across multiple reads.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct SparseDeserializeState {
-    /// Trailing defaults from previous read that haven't been consumed yet.
-    pub(crate) num_trailing_defaults: u64,
-    /// Non-default value pending after the trailing defaults.
-    pub(crate) has_value_after_defaults: bool,
-}
-
 /// Read sparse offsets from an async stream. Returns positions of non-default values.
 ///
 /// Must loop until `END_OF_GRANULE_FLAG` -- can't stop early even if we have enough
-/// rows, or the stream will be misaligned for the next column.
+/// rows, or the stream will be misaligned for the next column. A position at or
+/// past `num_rows` is dropped.
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) async fn read_sparse_offsets<R: ClickHouseRead>(
     reader: &mut R,
     num_rows: usize,
-    state: &mut SparseDeserializeState,
 ) -> Result<Vec<usize>> {
     let mut offsets = Vec::new();
     let mut current_position: u64 = 0;
 
-    // Handle state carried over from previous read
-    if state.num_trailing_defaults > 0 {
-        current_position += state.num_trailing_defaults;
-        state.num_trailing_defaults = 0;
-    }
-    if state.has_value_after_defaults {
-        if (current_position as usize) < num_rows {
-            offsets.push(current_position as usize);
-        }
-        current_position += 1;
-        state.has_value_after_defaults = false;
-    }
-
     loop {
         let group_size = reader.read_var_uint().await?;
-
         let is_end_of_granule = (group_size & END_OF_GRANULE_FLAG) != 0;
-        let actual_group_size = group_size & !END_OF_GRANULE_FLAG;
-
-        current_position += actual_group_size;
+        current_position = current_position.saturating_add(group_size & !END_OF_GRANULE_FLAG);
 
         if is_end_of_granule {
-            if current_position > num_rows as u64 {
-                state.num_trailing_defaults = current_position - num_rows as u64;
-            }
-            break;
+            return Ok(offsets);
         }
 
         if (current_position as usize) < num_rows {
             offsets.push(current_position as usize);
             current_position += 1;
-        } else {
-            state.has_value_after_defaults = true;
         }
     }
-
-    Ok(offsets)
 }
 
 #[cfg(test)]
@@ -105,10 +73,7 @@ mod tests {
         data.extend(encode_var_uint(3 | END_OF_GRANULE_FLAG)); // 3 trailing defaults
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 8, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 8).await.unwrap();
 
         assert_eq!(offsets, vec![2, 4]);
     }
@@ -119,10 +84,7 @@ mod tests {
         data.extend(encode_var_uint(4 | END_OF_GRANULE_FLAG));
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 4, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 4).await.unwrap();
 
         assert_eq!(offsets, [] as [usize; 0]);
     }
@@ -137,10 +99,7 @@ mod tests {
         data.extend(encode_var_uint(END_OF_GRANULE_FLAG)); // 0 trailing defaults
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 3, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 3).await.unwrap();
 
         assert_eq!(offsets, vec![0, 1, 2]);
     }
@@ -154,10 +113,7 @@ mod tests {
         data.extend(encode_var_uint(END_OF_GRANULE_FLAG)); // 0 trailing defaults
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 4, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 4).await.unwrap();
 
         assert_eq!(offsets, vec![0, 3]);
     }
@@ -169,10 +125,7 @@ mod tests {
         data.extend(encode_var_uint(1 | END_OF_GRANULE_FLAG));
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 1, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 1).await.unwrap();
 
         assert_eq!(offsets, [] as [usize; 0]);
     }
@@ -185,10 +138,7 @@ mod tests {
         data.extend(encode_var_uint(END_OF_GRANULE_FLAG)); // 0 trailing
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 1, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 1).await.unwrap();
 
         assert_eq!(offsets, vec![0]);
     }
@@ -202,10 +152,7 @@ mod tests {
         data.extend(encode_var_uint(END_OF_GRANULE_FLAG)); // 0 trailing defaults
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 1000, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 1000).await.unwrap();
 
         assert_eq!(offsets, vec![999]);
     }
@@ -218,10 +165,7 @@ mod tests {
         data.extend(encode_var_uint(0x63 | END_OF_GRANULE_FLAG)); // 99 trailing defaults
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 100, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 100).await.unwrap();
 
         assert_eq!(offsets, vec![0]);
     }
@@ -237,47 +181,23 @@ mod tests {
         data.extend(encode_var_uint(END_OF_GRANULE_FLAG)); // 0 trailing
 
         let mut bytes = std::io::Cursor::new(data);
-        let mut state = SparseDeserializeState::default();
-        let offsets = read_sparse_offsets(&mut bytes, 6, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 6).await.unwrap();
 
         assert_eq!(offsets, vec![0, 1, 2, 5]);
     }
 
     #[tokio::test]
-    async fn test_state_carry_trailing_defaults() {
-        // Simulate state from a previous partial read that left trailing defaults.
-        // State: 2 unconsumed defaults from the previous read.
-        //
-        // New read covers only 3 rows of a block that the sparse stream
-        // encodes as covering 4 positions (2 carried + 1 value + 1 trailing).
-        // The trailing default beyond num_rows must be saved in state for the
-        // next caller.
-        //
-        // In practice our code always creates fresh state per column per block,
-        // but the carry-over paths must still be correct.
-        let mut state = SparseDeserializeState {
-            num_trailing_defaults: 2, // 2 unconsumed defaults carried in
-            has_value_after_defaults: false,
-        };
-        // Stream: 0 more defaults before next value (-> pos 2), then END with 1 trailing.
+    async fn test_group_sizes_past_u64_do_not_overflow() {
+        // Five groups of 2^62 - 1 defaults sum past u64::MAX.
         let mut data = Vec::new();
-        data.extend(encode_var_uint(0)); // 0 more defaults -> value at position 2
-        data.extend(encode_var_uint(1 | END_OF_GRANULE_FLAG)); // 1 trailing default
+        for _ in 0..5 {
+            data.extend(encode_var_uint(END_OF_GRANULE_FLAG - 1));
+        }
+        data.extend(encode_var_uint(END_OF_GRANULE_FLAG));
 
         let mut bytes = std::io::Cursor::new(data);
-        // Only 3 rows in this block -- the trailing default goes past the end.
-        let offsets = read_sparse_offsets(&mut bytes, 3, &mut state)
-            .await
-            .unwrap();
+        let offsets = read_sparse_offsets(&mut bytes, 8).await.unwrap();
 
-        // Carried 2 defaults -> position 2 is the value.
-        // But num_rows=3, so position 2 is inside the block.
-        assert_eq!(offsets, vec![2]);
-        // The 1 trailing default puts current_position at 4, which is > num_rows(3).
-        // state.num_trailing_defaults = 4 - 3 = 1.
-        assert_eq!(state.num_trailing_defaults, 1);
-        assert!(!state.has_value_after_defaults);
+        assert_eq!(offsets, [] as [usize; 0]);
     }
 }

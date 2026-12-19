@@ -64,7 +64,6 @@ serde = { version = ">=1.0.229, <2", features = ["derive"] }
 bytes = ">=1.12.1, <2"
 thiserror = ">=2.0.21, <3"
 tracing = { version = ">=0.1.44, <0.2", default-features = false, features = ["std"] }
-futures-util = { version = ">=0.3.34, <0.4", default-features = false }
 tokio = { version = ">=1.54.1, <2", features = ["rt", "macros", "io-util", "sync", "net", "time"] }
 
 # tcp

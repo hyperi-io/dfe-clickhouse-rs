@@ -17,8 +17,8 @@
 
 use clickhouse::Client;
 
-use crate::error::{Error, Result};
-use crate::native::decode::decode_block;
+use crate::error::Result;
+use crate::native::decode::{decode_block, read_block_info_after};
 use crate::native::io::ClickHouseRead;
 use crate::native::{BlockKind, DecodedBlock, FromColumn};
 use crate::tcp::TcpClient;
@@ -258,39 +258,12 @@ async fn decode_native_stream<R: ClickHouseRead>(mut r: R) -> Result<Vec<Decoded
         let Some(field1) = read_var_uint_or_eof(&mut r).await? else {
             return Ok(blocks);
         };
-        if field1 != 1 {
-            return Err(Error::BadResponse(format!(
-                "native over http: block info field id {field1} (expected 1)"
-            )));
-        }
-        finish_block_info(&mut r).await?;
+        read_block_info_after(&mut r, field1).await?;
 
         let num_columns = r.read_var_uint().await?;
         let num_rows = r.read_var_uint().await?;
         blocks.push(decode_block(&mut r, num_columns, num_rows, DBMS_TCP_PROTOCOL_VERSION).await?);
     }
-}
-
-/// The rest of a block info section, after its first field id was read as the
-/// end-of-stream probe.
-async fn finish_block_info<R: ClickHouseRead>(r: &mut R) -> Result<()> {
-    use tokio::io::AsyncReadExt;
-
-    let _is_overflows = r.read_u8().await?;
-    let field2 = r.read_var_uint().await?;
-    if field2 != 2 {
-        return Err(Error::BadResponse(format!(
-            "native over http: block info field id {field2} (expected 2)"
-        )));
-    }
-    let _bucket_num = r.read_i32_le().await?;
-    let terminator = r.read_var_uint().await?;
-    if terminator != 0 {
-        return Err(Error::BadResponse(format!(
-            "native over http: block info terminator {terminator} (expected 0)"
-        )));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

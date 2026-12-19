@@ -61,6 +61,10 @@ impl<'a> TcpQuery<'a> {
     /// is refused with `CANNOT_RESTORE_FROM_FIELD_DUMP` (536); the
     /// prefixed forms (`UInt64_41`, `Float64_1.5`) are accepted too.
     ///
+    /// The server reads a string a second time as escaped text, so a backslash
+    /// is escaped for that reader and again for the quoting (`'a\\\\b'` is the
+    /// string `a\b`), and a tab or newline is written `\t` or `\n`.
+    ///
     /// # Examples
     ///
     /// ```no_run

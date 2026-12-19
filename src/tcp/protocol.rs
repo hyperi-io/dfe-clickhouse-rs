@@ -253,44 +253,6 @@ impl Exception {
     }
 }
 
-/// Progress packet payload; which fields the wire carries depends on the
-/// negotiated revision, and an omitted one reads back as zero.
-///
-/// The fields exist because the bytes must be consumed to keep the
-/// stream aligned, not because a caller reads them; surfacing progress
-/// to callers is a separate feature.
-#[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
-pub(crate) struct Progress {
-    pub(crate) rows_read: u64,
-    pub(crate) bytes_read: u64,
-    pub(crate) total_rows_to_read: u64,
-    pub(crate) written_rows: u64,
-    pub(crate) written_bytes: u64,
-}
-
-/// ProfileInfo packet payload; read to keep the stream aligned, not yet
-/// surfaced to callers.
-#[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
-pub(crate) struct ProfileInfo {
-    pub(crate) rows: u64,
-    pub(crate) blocks: u64,
-    pub(crate) bytes: u64,
-    pub(crate) applied_limit: bool,
-    pub(crate) rows_before_limit: u64,
-}
-
-/// TableColumns packet payload (sent before INSERT to describe the
-/// destination schema); read to keep the stream aligned, not yet
-/// surfaced to callers.
-#[derive(Debug, Clone, Default)]
-#[allow(dead_code)]
-pub(crate) struct TableColumns {
-    pub(crate) external_table_name: String,
-    pub(crate) columns_definition: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

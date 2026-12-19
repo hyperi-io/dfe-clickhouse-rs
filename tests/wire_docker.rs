@@ -2812,6 +2812,62 @@ async fn an_http_dynamic_insert_streams_before_it_ends() {
     assert_eq!(stored.unwrap(), [u64::from(ROWS)]);
 }
 
+/// A schema read hands the server the table name as a parameter, so names
+/// carrying a quote, a backslash, a tab, a newline or a CR find their own table over
+/// HTTP and TCP, and a name that is no table reads as an empty schema, not a
+/// server error.
+#[tokio::test]
+async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
+    use dfe_clickhouse::dynamic::{DynamicError, fetch_dynamic_schema, fetch_dynamic_schema_tcp};
+
+    // The table name, then the same name spelled in backquoted SQL.
+    const NAMES: [(&str, &str); 4] = [
+        (r"it's\a", r"it\'s\\a"),
+        ("tab\there", r"tab\there"),
+        ("line\nbreak", r"line\nbreak"),
+        ("cr\rhere", r"cr\rhere"),
+    ];
+
+    require_docker!();
+    let _one = ONE_SERVER.acquire().await.unwrap();
+    let server = server().await;
+    let (tcp, http) = (server.tcp(), server.http());
+    tcp.execute("CREATE DATABASE IF NOT EXISTS wire")
+        .await
+        .unwrap();
+    let (http_client, tcp_client) = (http.as_http().unwrap(), tcp.as_tcp().unwrap());
+
+    let mut failures = Vec::new();
+    for (name, sql_name) in NAMES {
+        tcp.execute(&format!(
+            "CREATE OR REPLACE TABLE wire.`{sql_name}` (n UInt32, s String) \
+             ENGINE = MergeTree ORDER BY n"
+        ))
+        .await
+        .unwrap();
+        let over_http = fetch_dynamic_schema(http_client, "wire", name, None).await;
+        let over_tcp = fetch_dynamic_schema_tcp(tcp_client, "wire", name, None).await;
+        match (over_http, over_tcp) {
+            (Ok(h), Ok(t)) if h.len() == 2 && h.same_columns(&t) => {}
+            other => failures.push(format!("{name:?}: {other:?}")),
+        }
+    }
+
+    let missing = (
+        fetch_dynamic_schema(http_client, "wire", "it's no table", None).await,
+        fetch_dynamic_schema_tcp(tcp_client, "wire", "it's no table", None).await,
+    );
+    server.stop().await;
+
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    for read in [missing.0, missing.1] {
+        assert!(
+            matches!(read, Err(DynamicError::EmptySchema { .. })),
+            "{read:?}"
+        );
+    }
+}
+
 /// A transient server rejection stays retriable on both transports. A table
 /// capped at one part answers its second insert with code 252, `TOO_MANY_PARTS`.
 #[tokio::test]

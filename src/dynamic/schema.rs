@@ -120,30 +120,41 @@ struct SysColumn {
     default_kind: String,
 }
 
-/// Quote `value` as a string literal via upstream's escaper -- what it writes
-/// between the delimiters escapes `'` too, so this is exactly what
-/// `Query::bind` produces.
-///
-/// Upstream's `sql::escape` module is `pub(crate)` as of 0.15.2, so `_priv` is
-/// the only public route to it.
-fn quote_literal(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len() + 2);
-    let _ = clickhouse::_priv::sql_escape_identifier(value, &mut escaped);
-    format!("'{}'", &escaped[1..escaped.len() - 1])
-}
-
 /// The `system.columns` projection a schema is read from, on either transport.
 ///
-/// The literals are in the SQL text because the native protocol carries
-/// `{name:Type}` parameters in a wire section the TCP writer does not emit
-/// (code 456, `Substitution 'x' is not set`).
-pub(crate) fn system_columns_sql(database: &str, table: &str) -> String {
-    format!(
-        "SELECT name, type AS col_type, default_kind FROM system.columns \
-         WHERE database = {} AND table = {} ORDER BY position",
-        quote_literal(database),
-        quote_literal(table)
-    )
+/// `{database:String}` and `{table:String}` are server-side parameters: HTTP
+/// sends them as `param_*` request parameters and TCP in the Query packet's
+/// parameters section, so no value is ever part of the SQL text.
+const SYSTEM_COLUMNS_SQL: &str = "SELECT name, type AS col_type, default_kind \
+     FROM system.columns \
+     WHERE database = {database:String} AND table = {table:String} \
+     ORDER BY position";
+
+/// `value` as the Field dump a TCP query parameter carries.
+///
+/// The server restores the dump to a string and then reads that string a second
+/// time as escaped text, where a backslash starts an escape and a raw tab or
+/// newline ends the value. So the value is escaped for the text reader first,
+/// then quoted for the dump.
+///
+/// Upstream's `sql::escape` module is `pub(crate)` as of 0.15.2, so `_priv` is
+/// the only public route to its quoting.
+#[cfg(feature = "tcp")]
+fn tcp_param(value: &str) -> String {
+    let mut text = String::with_capacity(value.len());
+    for c in value.chars() {
+        match c {
+            '\\' => text.push_str(r"\\"),
+            '\t' => text.push_str(r"\t"),
+            '\n' => text.push_str(r"\n"),
+            '\r' => text.push_str(r"\r"),
+            '\0' => text.push_str(r"\0"),
+            c => text.push(c),
+        }
+    }
+    let mut quoted = String::with_capacity(text.len() + 2);
+    let _ = clickhouse::_priv::sql_escape_identifier(&text, &mut quoted);
+    format!("'{}'", &quoted[1..quoted.len() - 1])
 }
 
 /// Rows to schema, whichever transport read them; empty means no such table.
@@ -183,7 +194,9 @@ pub async fn fetch_dynamic_schema(
     let full_table = format!("{database}.{table}");
     let read = async {
         Ok(client
-            .query_raw(&system_columns_sql(database, table))
+            .query_raw(SYSTEM_COLUMNS_SQL)
+            .param("database", database)
+            .param("table", table)
             .fetch_all::<SysColumn>()
             .await?)
     };
@@ -214,7 +227,9 @@ pub async fn fetch_dynamic_schema_tcp(
     let full_table = format!("{database}.{table}");
     let read = async {
         let blocks = client
-            .query(&system_columns_sql(database, table))
+            .query(SYSTEM_COLUMNS_SQL)
+            .param("database", tcp_param(database))
+            .param("table", tcp_param(table))
             .fetch_blocks()
             .await?;
         let mut rows = Vec::new();
@@ -512,25 +527,23 @@ mod tests {
         assert!(matches!(err, DynamicError::EmptySchema { .. }), "{err:?}");
     }
 
-    /// The projection is built from escaped literals, so a table name carrying
-    /// a quote cannot close the string and append SQL of its own.
+    /// The dump is a single-quoted literal whose body is the value escaped for
+    /// the server's text reader (backslash, tab, newline, CR, NUL) and then
+    /// for the quoting (backslash, quote, backquote).
+    #[cfg(feature = "tcp")]
     #[test]
-    fn system_columns_sql_is_injection_safe() {
-        let sql = system_columns_sql("db", "t'; DROP TABLE users; --");
-        // The quote is escaped, so the literal never closes and the injected
-        // text stays inside it as data.
-        assert!(
-            sql.contains(r"table = 't\'; DROP TABLE users; --'"),
-            "{sql}"
-        );
-        assert!(sql.ends_with("ORDER BY position"), "{sql}");
-        assert!(sql.contains("database = 'db'"), "{sql}");
-        // A backslash is escaped too, so it cannot escape the closing quote.
-        assert!(
-            system_columns_sql("db", r"t\").contains(r"'t\\'"),
-            "{}",
-            system_columns_sql("db", r"t\")
-        );
+    fn tcp_param_escapes_for_the_text_reader_then_the_quoting() {
+        for (value, dump) in [
+            ("db", "'db'"),
+            ("", "''"),
+            ("t'; DROP TABLE users; --", r"'t\'; DROP TABLE users; --'"),
+            (r"t\", r"'t\\\\'"),
+            (r"it's\a", r"'it\'s\\\\a'"),
+            ("a\tb\nc\rd\0e", r"'a\\tb\\nc\\rd\\0e'"),
+            ("a`b", r"'a\`b'"),
+        ] {
+            assert_eq!(tcp_param(value), dump, "{value:?}");
+        }
     }
 
     /// A column added, dropped, retyped, re-defaulted or moved is a different

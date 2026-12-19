@@ -45,11 +45,6 @@ pub enum Error {
     VariantDiscriminatorIsOutOfBound(usize),
     #[error("a custom error message from serde: {0}")]
     Custom(String),
-    /// Background worker task exited; the inserter is no longer
-    /// accepting commands. Terminal: construct a fresh inserter,
-    /// don't retry the same handle.
-    #[error("background worker task has exited; the inserter is no longer accepting commands")]
-    WorkerExited,
     /// Structured server-side exception parsed from the response.
     /// Preferred over [`Error::BadResponse`] when the server returned
     /// a recognisable `Code: NNN. DB::Exception: ...` body. Callers

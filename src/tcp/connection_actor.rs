@@ -17,15 +17,13 @@
 //! wire; the actor observes the reply channel closing and reacts at
 //! protocol level (Cancel packet, bounded drain, return to pool).
 //!
-//! Three capabilities only this shape unlocks:
+//! Two capabilities only this shape unlocks:
 //!
 //! 1. Protocol-level Cancel during an in-flight query -- the writer is
 //!    free to send it because no caller holds it.
 //! 2. Full-duplex Exception detection during INSERT -- the reader
 //!    sub-task surfaces a server-side rejection before the next block
 //!    goes on the wire.
-//! 3. Idle keepalive -- Ping between commands without racing a caller
-//!    for the writer.
 //!
 //! # Internal layout
 //!
@@ -65,7 +63,7 @@ use tokio::time::Sleep;
 use crate::error::{Error, Result};
 use crate::tcp::client_info::ClientInfo;
 use crate::tcp::connect;
-use crate::tcp::protocol::ServerHello;
+use crate::tcp::protocol::{DBMS_TCP_PROTOCOL_VERSION, ServerHello};
 use crate::tcp::reader::{self, ServerPacket};
 use crate::tcp::transport::MaybeTlsStream;
 use crate::tcp::writer::{self, CLIENT_NAME, CLIENT_VERSION_MAJOR_STR, CLIENT_VERSION_MINOR_STR};
@@ -672,7 +670,7 @@ impl ConnectionActor {
             CLIENT_NAME,
             CLIENT_VERSION_MAJOR_STR.parse().unwrap_or(0),
             CLIENT_VERSION_MINOR_STR.parse().unwrap_or(0),
-            self.server_hello.revision,
+            DBMS_TCP_PROTOCOL_VERSION,
             &self.quota_key,
         );
         info.initial_query_id.push_str(query_id);
@@ -1444,6 +1442,11 @@ mod tests {
     /// A real loopback rather than `tokio::io::duplex` because
     /// `MaybeTlsStream::Plain` wraps a concrete `TcpStream`.
     async fn paired() -> (ConnectionHandle, TcpStream) {
+        paired_at_revision(DBMS_TCP_PROTOCOL_VERSION).await
+    }
+
+    /// [`paired`] against a server that reports `revision` in its Hello.
+    async fn paired_at_revision(revision: u64) -> (ConnectionHandle, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connect_fut = TcpStream::connect(addr);
@@ -1457,7 +1460,7 @@ mod tests {
         let hello = ServerHello {
             server_name: "mock".to_string(),
             version: (1, 0, 0),
-            revision: DBMS_TCP_PROTOCOL_VERSION,
+            revision,
             timezone: None,
             display_name: None,
         };
@@ -2179,6 +2182,50 @@ mod tests {
         assert!(handle.is_alive());
 
         let _server = server_task.await.unwrap();
+    }
+
+    /// `ClientInfo` names the revision this client advertised in its Hello,
+    /// as the cpp client does, not a higher one the server reports.
+    #[tokio::test]
+    async fn client_info_carries_the_advertised_revision_not_the_servers() {
+        use crate::native::io::ClickHouseRead;
+        use tokio::io::AsyncReadExt;
+
+        let (handle, mut server) = paired_at_revision(DBMS_TCP_PROTOCOL_VERSION + 4).await;
+
+        let server_task = tokio::spawn(async move {
+            assert_eq!(
+                server.read_var_uint().await.unwrap(),
+                ClientPacketId::Query as u64
+            );
+            assert_eq!(server.read_utf8_string().await.unwrap(), "q1");
+            // `ClientInfo` in wire order, up to the revision.
+            let _query_kind = read_byte(&mut server).await;
+            for field in ["initial_user", "initial_query_id", "initial_address"] {
+                server.read_utf8_string().await.expect(field);
+            }
+            let _initial_query_start_time = server.read_i64_le().await.unwrap();
+            let _iface_type = read_byte(&mut server).await;
+            for field in ["os_user", "client_hostname", "client_name"] {
+                server.read_utf8_string().await.expect(field);
+            }
+            let _major = server.read_var_uint().await.unwrap();
+            let _minor = server.read_var_uint().await.unwrap();
+            let client_revision = server.read_var_uint().await.unwrap();
+            server
+                .write_var_uint(ServerPacketId::EndOfStream as u64)
+                .await
+                .unwrap();
+            server.flush().await.unwrap();
+            (server, client_revision)
+        });
+
+        handle
+            .execute_query("q1".into(), "SELECT 1".into(), Vec::new(), Vec::new())
+            .await
+            .expect("the query runs to EndOfStream");
+        let (_server, client_revision) = server_task.await.unwrap();
+        assert_eq!(client_revision, DBMS_TCP_PROTOCOL_VERSION);
     }
 
     #[tokio::test]

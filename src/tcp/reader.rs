@@ -26,7 +26,7 @@
 use tokio::io::AsyncReadExt;
 
 use crate::error::{Error, Result};
-use crate::native::decode::{BlockKind, DecodedBlock, decode_block};
+use crate::native::decode::{BlockKind, DecodedBlock, MAX_BLOCK_COLUMNS, decode_block};
 use crate::native::io::ClickHouseRead;
 use crate::tcp::protocol::{
     DBMS_MIN_PROTOCOL_VERSION_WITH_CHUNKED_PACKETS,
@@ -38,19 +38,9 @@ use crate::tcp::protocol::{
     DBMS_MIN_REVISION_WITH_SERVER_TIMEZONE, DBMS_MIN_REVISION_WITH_TEMPORARY_TABLES,
     DBMS_MIN_REVISION_WITH_VERSION_PATCH,
     DBMS_MIN_REVISION_WITH_VERSIONED_PARALLEL_REPLICAS_PROTOCOL, DBMS_TCP_PROTOCOL_VERSION,
-    Exception, ProfileInfo, Progress, ServerHello, ServerPacketId, TCP_EXCEPTION_STACK_TRACE_CAP,
-    TableColumns, truncate_on_char_boundary,
+    Exception, ServerHello, ServerPacketId, TCP_EXCEPTION_STACK_TRACE_CAP,
+    truncate_on_char_boundary,
 };
-
-/// Upper bound on the column count a single block header may declare.
-/// The wire value is an unbounded varuint that both block bodies size
-/// their allocations from, and `Vec::with_capacity` aborts the process
-/// rather than erroring, which a library cannot catch. ClickHouse itself
-/// refuses tables far below this, so no legitimate block reaches it.
-///
-/// Duplicates `native::io`'s constant of the same name and value; the two
-/// collapse to one once the codec's copy is reachable from here.
-const MAX_BLOCK_COLUMNS: u64 = 16_384;
 
 /// Cap on the password-complexity rules a server may declare in Hello.
 ///
@@ -70,12 +60,9 @@ pub(crate) const DBMS_MIN_REVISION_WITH_TOTAL_ROWS_IN_PROGRESS: u64 = 51554;
 ///
 /// A schema block (`num_rows == 0`) surfaces its `(name, type_name)`
 /// pairs in [`ServerPacket::Data::columns`]; a payload block is decoded
-/// inline and surfaces as [`ServerPacket::DataBlock`]. `Log` and
-/// `ProfileEvents` are read and discarded here.
-///
-/// Several fields exist only because the bytes must be consumed to keep
-/// the stream aligned; surfacing progress, profile info and table
-/// columns to callers is a separate feature.
+/// inline and surfaces as [`ServerPacket::DataBlock`]. `Progress`,
+/// `ProfileInfo`, `TableColumns`, `Log` and `ProfileEvents` are read and
+/// discarded here, so their variants carry no payload.
 #[derive(Debug)]
 #[allow(dead_code)]
 pub(crate) enum ServerPacket {
@@ -101,8 +88,8 @@ pub(crate) enum ServerPacket {
     /// aligned against the next packet.
     DataBlock(DecodedBlock),
     Exception(Exception),
-    Progress(Progress),
-    ProfileInfo(ProfileInfo),
+    Progress,
+    ProfileInfo,
     Pong,
     EndOfStream,
     /// Server-log packet (sent when the caller set `send_logs_level`,
@@ -110,7 +97,7 @@ pub(crate) enum ServerPacket {
     /// Native block are read and discarded at this layer to keep the
     /// stream aligned; the log lines are not surfaced to callers.
     Log,
-    TableColumns(TableColumns),
+    TableColumns,
     /// ProfileEvents telemetry. The packet's leading string + Native
     /// block are read and discarded at this layer to keep the stream
     /// aligned; the event values are not surfaced to callers.
@@ -253,99 +240,72 @@ pub(crate) async fn read_exception<R: ClickHouseRead>(r: &mut R) -> Result<Excep
     })
 }
 
-/// Read a Progress packet. Field set widens with the negotiated
-/// revision, matching cpp `case ServerCodes::Progress` 735-764:
+/// Read and discard a Progress packet. Field set widens with the
+/// negotiated revision, matching cpp `case ServerCodes::Progress` 735-764:
 ///
 /// - `rows_read`, `bytes_read` are always present.
 /// - `total_rows_to_read` is sent at revisions >=
 ///   [`DBMS_MIN_REVISION_WITH_TOTAL_ROWS_IN_PROGRESS`] (51554).
 /// - `written_rows`, `written_bytes` are sent at revisions >=
 ///   [`DBMS_MIN_REVISION_WITH_CLIENT_WRITE_INFO`] (54420).
-///
-/// Omitted fields read back as zero.
-pub(crate) async fn read_progress<R: ClickHouseRead>(
+pub(crate) async fn skip_progress<R: ClickHouseRead>(
     r: &mut R,
     server_revision: u64,
-) -> Result<Progress> {
+) -> Result<()> {
     // The server gates each field on the revision WE advertised
     // (`ProgressValues::write`), so read on the effective one.
     let effective = server_revision.min(DBMS_TCP_PROTOCOL_VERSION);
-    let rows_read = r.read_var_uint().await?;
-    let bytes_read = r.read_var_uint().await?;
-    let total_rows_to_read = if effective >= DBMS_MIN_REVISION_WITH_TOTAL_ROWS_IN_PROGRESS {
-        r.read_var_uint().await?
-    } else {
-        0
-    };
+    let _rows_read = r.read_var_uint().await?;
+    let _bytes_read = r.read_var_uint().await?;
+    if effective >= DBMS_MIN_REVISION_WITH_TOTAL_ROWS_IN_PROGRESS {
+        let _total_rows_to_read = r.read_var_uint().await?;
+    }
     // Field order is the server's, which is not the order of the gates:
     // total_bytes precedes the write info despite a higher gate, and elapsed
     // time trails it despite a lower one.
     if effective >= DBMS_MIN_PROTOCOL_VERSION_WITH_TOTAL_BYTES_IN_PROGRESS {
         let _total_bytes_to_read = r.read_var_uint().await?;
     }
-    let (written_rows, written_bytes) = if effective >= DBMS_MIN_REVISION_WITH_CLIENT_WRITE_INFO {
-        let wr = r.read_var_uint().await?;
-        let wb = r.read_var_uint().await?;
-        (wr, wb)
-    } else {
-        (0, 0)
-    };
+    if effective >= DBMS_MIN_REVISION_WITH_CLIENT_WRITE_INFO {
+        let _written_rows = r.read_var_uint().await?;
+        let _written_bytes = r.read_var_uint().await?;
+    }
     if effective >= DBMS_MIN_PROTOCOL_VERSION_WITH_SERVER_QUERY_TIME_IN_PROGRESS {
         let _elapsed_ns = r.read_var_uint().await?;
     }
-    Ok(Progress {
-        rows_read,
-        bytes_read,
-        total_rows_to_read,
-        written_rows,
-        written_bytes,
-    })
+    Ok(())
 }
 
-/// Read a ProfileInfo packet. Five varints followed by a one-byte
-/// `applied_limit` flag. Mirrors cpp `case ServerCodes::ProfileInfo`
-/// 706-732.
-///
-/// cpp reads the trailing `calculated_rows_before_limit` flag too;
-/// it is not surfaced through this client's [`ProfileInfo`] struct
-/// and is discarded after read so the stream pointer advances
-/// correctly to the next packet.
-pub(crate) async fn read_profile_info<R: ClickHouseRead>(
+/// Read and discard a ProfileInfo packet. Five varints followed by a
+/// one-byte `applied_limit` flag. Mirrors cpp `case
+/// ServerCodes::ProfileInfo` 706-732, including the trailing
+/// `calculated_rows_before_limit` flag.
+pub(crate) async fn skip_profile_info<R: ClickHouseRead>(
     r: &mut R,
     server_revision: u64,
-) -> Result<ProfileInfo> {
-    let rows = r.read_var_uint().await?;
-    let blocks = r.read_var_uint().await?;
-    let bytes = r.read_var_uint().await?;
-    let applied_limit = r.read_u8().await? != 0;
-    let rows_before_limit = r.read_var_uint().await?;
-    // calculated_rows_before_limit -- discarded, see rustdoc above.
-    let _ = r.read_u8().await?;
+) -> Result<()> {
+    let _rows = r.read_var_uint().await?;
+    let _blocks = r.read_var_uint().await?;
+    let _bytes = r.read_var_uint().await?;
+    let _applied_limit = r.read_u8().await?;
+    let _rows_before_limit = r.read_var_uint().await?;
+    let _calculated_rows_before_limit = r.read_u8().await?;
     if server_revision.min(DBMS_TCP_PROTOCOL_VERSION)
         >= DBMS_MIN_REVISION_WITH_ROWS_BEFORE_AGGREGATION
     {
         let _applied_aggregation = r.read_u8().await?;
         let _rows_before_aggregation = r.read_var_uint().await?;
     }
-    Ok(ProfileInfo {
-        rows,
-        blocks,
-        bytes,
-        applied_limit,
-        rows_before_limit,
-    })
+    Ok(())
 }
 
-/// Read a TableColumns packet -- two length-prefixed strings:
+/// Read and discard a TableColumns packet -- two length-prefixed strings:
 /// the external-table name (empty for default INSERT target)
 /// followed by the columns-definition DDL fragment.
-pub(crate) async fn read_table_columns<R: ClickHouseRead>(r: &mut R) -> Result<TableColumns> {
-    let external_table_name = r.read_utf8_string().await?;
-    let columns_definition = r.read_utf8_string().await?;
-    Ok(TableColumns {
-        external_table_name,
-        columns_definition,
-    })
+pub(crate) async fn skip_table_columns<R: ClickHouseRead>(r: &mut R) -> Result<()> {
+    let _external_table_name = r.read_utf8_string().await?;
+    let _columns_definition = r.read_utf8_string().await?;
+    Ok(())
 }
 
 /// Read the Data block header -- `(table_name, num_columns,
@@ -501,12 +461,14 @@ pub(crate) async fn read_packet<R: ClickHouseRead>(
             }
         }
         ServerPacketId::Exception => Ok(ServerPacket::Exception(read_exception(r).await?)),
-        ServerPacketId::Progress => Ok(ServerPacket::Progress(
-            read_progress(r, server_revision).await?,
-        )),
-        ServerPacketId::ProfileInfo => Ok(ServerPacket::ProfileInfo(
-            read_profile_info(r, server_revision).await?,
-        )),
+        ServerPacketId::Progress => {
+            skip_progress(r, server_revision).await?;
+            Ok(ServerPacket::Progress)
+        }
+        ServerPacketId::ProfileInfo => {
+            skip_profile_info(r, server_revision).await?;
+            Ok(ServerPacket::ProfileInfo)
+        }
         ServerPacketId::Pong => Ok(ServerPacket::Pong),
         ServerPacketId::EndOfStream => Ok(ServerPacket::EndOfStream),
         ServerPacketId::Log => {
@@ -517,7 +479,8 @@ pub(crate) async fn read_packet<R: ClickHouseRead>(
             Ok(ServerPacket::Log)
         }
         ServerPacketId::TableColumns => {
-            Ok(ServerPacket::TableColumns(read_table_columns(r).await?))
+            skip_table_columns(r).await?;
+            Ok(ServerPacket::TableColumns)
         }
         ServerPacketId::ProfileEvents => {
             // Sent during normal query execution (rev >= 54451, always
@@ -672,6 +635,31 @@ mod tests {
         match err {
             Error::BadResponse(msg) => assert!(msg.contains("above the"), "got {msg}"),
             other => panic!("expected BadResponse, got {other:?}"),
+        }
+    }
+
+    /// The header cap is the decoder's own, so a column count `decode_block`
+    /// accepts is not refused one layer earlier.
+    #[tokio::test]
+    async fn data_block_header_cap_is_the_decoders() {
+        for (num_columns, accepted) in [(MAX_BLOCK_COLUMNS, true), (MAX_BLOCK_COLUMNS + 1, false)] {
+            let mut buf = Vec::new();
+            buf.write_string(b"").await.unwrap(); // table_name
+            buf.write_var_uint(1).await.unwrap();
+            buf.write_u8(0).await.unwrap(); // is_overflows
+            buf.write_var_uint(2).await.unwrap();
+            buf.write_i32_le(-1).await.unwrap(); // bucket_num
+            buf.write_var_uint(0).await.unwrap(); // block info terminator
+            buf.write_var_uint(num_columns).await.unwrap();
+            buf.write_var_uint(0).await.unwrap(); // num_rows
+
+            let header =
+                read_data_block_header(&mut Cursor::new(buf), DBMS_TCP_PROTOCOL_VERSION).await;
+            assert_eq!(
+                header.is_ok(),
+                accepted,
+                "{num_columns} columns: {header:?}"
+            );
         }
     }
 
@@ -843,21 +831,20 @@ mod tests {
         }
     }
 
+    // The skip tests assert the cursor stops on the packet's last byte: one
+    // byte short misaligns the next packet, one long fails on the empty cursor.
     #[tokio::test]
     async fn progress_revision_gating_legacy() {
         // Legacy: only rows_read + bytes_read on the wire.
         let mut buf = Vec::new();
         buf.write_var_uint(100).await.unwrap();
         buf.write_var_uint(2048).await.unwrap();
+        let len = buf.len() as u64;
         let mut cur = Cursor::new(buf);
         // Revision below the total-rows gate.
         let legacy_revision = DBMS_MIN_REVISION_WITH_TOTAL_ROWS_IN_PROGRESS - 1;
-        let p = read_progress(&mut cur, legacy_revision).await.unwrap();
-        assert_eq!(p.rows_read, 100);
-        assert_eq!(p.bytes_read, 2048);
-        assert_eq!(p.total_rows_to_read, 0);
-        assert_eq!(p.written_rows, 0);
-        assert_eq!(p.written_bytes, 0);
+        skip_progress(&mut cur, legacy_revision).await.unwrap();
+        assert_eq!(cur.position(), len);
     }
 
     #[tokio::test]
@@ -870,41 +857,35 @@ mod tests {
         buf.write_var_uint(50).await.unwrap(); // written_rows
         buf.write_var_uint(1024).await.unwrap(); // written_bytes
         buf.write_var_uint(12_345).await.unwrap(); // elapsed_ns
+        let len = buf.len() as u64;
         let mut cur = Cursor::new(buf);
-        let p = read_progress(&mut cur, DBMS_TCP_PROTOCOL_VERSION)
+        skip_progress(&mut cur, DBMS_TCP_PROTOCOL_VERSION)
             .await
             .unwrap();
-        assert_eq!(p.rows_read, 100);
-        assert_eq!(p.bytes_read, 2048);
-        assert_eq!(p.total_rows_to_read, 10_000);
-        assert_eq!(p.written_rows, 50);
-        assert_eq!(p.written_bytes, 1024);
+        assert_eq!(cur.position(), len);
     }
 
     #[tokio::test]
-    async fn profile_info_roundtrip() {
+    async fn profile_info_is_skipped_whole() {
         let mut buf = Vec::new();
         buf.write_var_uint(1000).await.unwrap(); // rows
         buf.write_var_uint(5).await.unwrap(); // blocks
         buf.write_var_uint(32768).await.unwrap(); // bytes
         buf.write_u8(1).await.unwrap(); // applied_limit = true
         buf.write_var_uint(500).await.unwrap(); // rows_before_limit
-        buf.write_u8(0).await.unwrap(); // calculated_rows_before_limit (discarded)
-        buf.write_u8(1).await.unwrap(); // applied_aggregation (discarded)
-        buf.write_var_uint(250).await.unwrap(); // rows_before_aggregation (discarded)
+        buf.write_u8(0).await.unwrap(); // calculated_rows_before_limit
+        buf.write_u8(1).await.unwrap(); // applied_aggregation
+        buf.write_var_uint(250).await.unwrap(); // rows_before_aggregation
+        let len = buf.len() as u64;
         let mut cur = Cursor::new(buf);
-        let pi = read_profile_info(&mut cur, DBMS_TCP_PROTOCOL_VERSION)
+        skip_profile_info(&mut cur, DBMS_TCP_PROTOCOL_VERSION)
             .await
             .unwrap();
-        assert_eq!(pi.rows, 1000);
-        assert_eq!(pi.blocks, 5);
-        assert_eq!(pi.bytes, 32768);
-        assert!(pi.applied_limit);
-        assert_eq!(pi.rows_before_limit, 500);
+        assert_eq!(cur.position(), len);
     }
 
     #[tokio::test]
-    async fn table_columns_roundtrip() {
+    async fn table_columns_is_skipped_whole() {
         let mut buf = Vec::new();
         buf.write_string("".as_bytes()).await.unwrap();
         buf.write_string(
@@ -912,10 +893,10 @@ mod tests {
         )
         .await
         .unwrap();
+        let len = buf.len() as u64;
         let mut cur = Cursor::new(buf);
-        let tc = read_table_columns(&mut cur).await.unwrap();
-        assert_eq!(tc.external_table_name, "");
-        assert!(tc.columns_definition.starts_with("columns format version"));
+        skip_table_columns(&mut cur).await.unwrap();
+        assert_eq!(cur.position(), len);
     }
 
     #[tokio::test]
