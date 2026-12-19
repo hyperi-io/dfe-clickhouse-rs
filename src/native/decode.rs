@@ -30,8 +30,13 @@ const MAX_DECODE_DEPTH: usize = 32;
 /// server-controlled varuint that sizes every per-column buffer in the block.
 const MAX_BLOCK_ROWS: u64 = 1 << 28;
 
-/// Hard cap on the `num_columns` a Data packet header may declare.
-const MAX_BLOCK_COLUMNS: u64 = 1 << 16;
+/// Hard cap on the `num_columns` a Data packet header may declare, shared by
+/// the Native decoder and the TCP packet reader.
+///
+/// The wire value is an unbounded varuint that block bodies size their
+/// allocations from, and `Vec::with_capacity` aborts the process rather than
+/// erroring, which a library cannot catch.
+pub(crate) const MAX_BLOCK_COLUMNS: u64 = 1 << 16;
 
 /// Bytes a block's sparse columns may expand to, summed over them. A dense
 /// column is backed byte for byte by the wire, but a sparse one's defaults are
@@ -738,6 +743,16 @@ impl<T: FromColumn> FromColumn for Option<T> {
 /// [`Error::BadResponse`] on an unexpected field id or terminator.
 pub(crate) async fn read_block_info<R: ClickHouseRead>(r: &mut R) -> Result<()> {
     let field1 = r.read_var_uint().await?;
+    read_block_info_after(r, field1).await
+}
+
+/// [`read_block_info`] for a caller that already read the first field id, as
+/// the end-of-stream probe of a `FORMAT Native` body does.
+///
+/// # Errors
+///
+/// [`Error::BadResponse`] on an unexpected field id or terminator.
+pub(crate) async fn read_block_info_after<R: ClickHouseRead>(r: &mut R, field1: u64) -> Result<()> {
     if field1 != 1 {
         return Err(Error::BadResponse(format!(
             "native: block info field id {field1} (expected 1 = is_overflows)"
@@ -1003,9 +1018,7 @@ fn decode_serialized<'a, R: ClickHouseRead + 'a>(
             }
             Serialization::Sparse => {
                 let rows = usize::try_from(num_rows).unwrap_or(usize::MAX);
-                let mut state = crate::native::sparse::SparseDeserializeState::default();
-                let positions =
-                    crate::native::sparse::read_sparse_offsets(r, rows, &mut state).await?;
+                let positions = crate::native::sparse::read_sparse_offsets(r, rows).await?;
                 let present = u64::try_from(positions.len()).unwrap_or(u64::MAX);
                 let dense = match unwrapped(col_type) {
                     // `SerializationSparse` sends a Nullable's values with no

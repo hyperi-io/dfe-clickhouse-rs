@@ -204,27 +204,10 @@ mod tests {
 
     #[tokio::test]
     async fn raw_cursor_skips_protocol_chatter() {
-        use crate::tcp::protocol::{ProfileInfo, Progress};
         let (tx, rx) = mpsc::channel(8);
         let mut cur = TcpRawCursor::from_receiver(rx);
-        tx.send(Ok(ServerPacket::Progress(Progress {
-            rows_read: 1,
-            bytes_read: 8,
-            total_rows_to_read: 0,
-            written_rows: 0,
-            written_bytes: 0,
-        })))
-        .await
-        .unwrap();
-        tx.send(Ok(ServerPacket::ProfileInfo(ProfileInfo {
-            rows: 1,
-            blocks: 1,
-            bytes: 8,
-            applied_limit: false,
-            rows_before_limit: 0,
-        })))
-        .await
-        .unwrap();
+        tx.send(Ok(ServerPacket::Progress)).await.unwrap();
+        tx.send(Ok(ServerPacket::ProfileInfo)).await.unwrap();
         tx.send(Ok(ServerPacket::EndOfStream)).await.unwrap();
         assert!(cur.next_block().await.unwrap().is_none());
     }

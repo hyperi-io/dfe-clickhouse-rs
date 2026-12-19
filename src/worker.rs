@@ -5,11 +5,9 @@
 //! `crate::tcp::connection_actor`.
 
 use std::future::Future;
-use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
-use tokio::time::MissedTickBehavior;
 
 use tracing::{Instrument, Span, debug, trace};
 
@@ -26,18 +24,6 @@ pub(crate) trait CommandWorker: Send + 'static {
     /// the worker.
     fn handle(&mut self, cmd: Self::Command) -> impl Future<Output = ()> + Send + '_;
 
-    /// Fires every [`idle_interval`][Self::idle_interval] when no
-    /// command is pending. Default: no-op.
-    fn on_idle(&mut self) -> impl Future<Output = ()> + Send + '_ {
-        async {}
-    }
-
-    /// Period for [`on_idle`][Self::on_idle]. `None` disables
-    /// periodic ticks.
-    fn idle_interval(&self) -> Option<Duration> {
-        None
-    }
-
     /// Final-cleanup hook before the task exits. Not called on
     /// panic.
     fn on_shutdown(&mut self) -> impl Future<Output = ()> + Send + '_ {
@@ -47,17 +33,6 @@ pub(crate) trait CommandWorker: Send + 'static {
     /// Tracing span / diagnostic label. Always implement -- there's
     /// no sensible generic default.
     fn name() -> &'static str;
-
-    /// What to do when an idle-tick fires later than scheduled (after
-    /// a long [`handle`][Self::handle] call or a paused runtime).
-    /// Default is [`Skip`][MissedTickBehavior::Skip]: drop the
-    /// backlog, schedule the next tick from now. The right choice
-    /// for flush timers -- after a 30 s pause we want ONE flush,
-    /// not 6 back-to-back. Override for workers that need every
-    /// missed tick to fire.
-    fn missed_tick_behavior() -> MissedTickBehavior {
-        MissedTickBehavior::Skip
-    }
 }
 
 /// Owns a spawned worker task. Drop triggers implicit graceful
@@ -162,28 +137,25 @@ impl<C: Send + 'static> WorkerHandle<C> {
     /// # Errors
     ///
     /// [`SendError`] if the worker exited.
-    pub(crate) async fn send(&self, cmd: C) -> Result<(), SendError<C>> {
+    pub(crate) async fn send(&self, cmd: C) -> Result<(), SendError> {
         self.tx
             .send((cmd, Span::current()))
             .await
-            .map_err(|e| SendError(e.0.0))
+            .map_err(|_| SendError)
     }
 }
 
-/// Worker exited; command returned for caller-side recovery or DLQ.
-/// `#[non_exhaustive]` reserves room for future fields (e.g. exit
-/// reason); access the command via `err.0`.
+/// The worker exited, so the command was not sent.
 #[derive(Debug)]
-#[non_exhaustive]
-pub(crate) struct SendError<C>(pub C);
+pub(crate) struct SendError;
 
-impl<C> std::fmt::Display for SendError<C> {
+impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("worker has exited; cannot send command")
     }
 }
 
-impl<C: std::fmt::Debug> std::error::Error for SendError<C> {}
+impl std::error::Error for SendError {}
 
 /// Spawn a [`CommandWorker`]. `capacity` is the mpsc channel size
 /// (16-64 typical; ~8K for high-fan-in inserters). Returns a
@@ -191,8 +163,8 @@ impl<C: std::fmt::Debug> std::error::Error for SendError<C> {}
 ///
 /// # Panics
 ///
-/// Runner doesn't catch panics. Panics in `handle` / `on_idle` /
-/// `on_shutdown` surface as [`JoinError`] via
+/// Runner doesn't catch panics. Panics in `handle` / `on_shutdown`
+/// surface as [`JoinError`] via
 /// [`WorkerControl::shutdown`]. Worker is then considered broken;
 /// discard the inserter (matches `sqlx-sqlite` policy).
 pub(crate) fn spawn<W: CommandWorker>(worker: W, capacity: usize) -> WorkerControl<W::Command> {
@@ -217,55 +189,31 @@ async fn run<W: CommandWorker>(
     let name = W::name();
     debug!(target: "clickhouse::worker", worker = name, "started");
 
-    let interval = worker.idle_interval();
-    let missed_tick = W::missed_tick_behavior();
-    let mut idle = interval.map(|period| {
-        let mut iv = tokio::time::interval(period);
-        iv.set_missed_tick_behavior(missed_tick);
-        iv
-    });
-
     loop {
-        // Two arms rather than an `if let`: each is a distinct `select!`, and
-        // the idle branch only exists when a tick interval was configured.
-        #[allow(clippy::single_match_else)]
-        let next = match idle.as_mut() {
-            Some(iv) => tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => None,
-                cmd = rx.recv() => cmd.map(NextEvent::Command),
-                _ = iv.tick() => Some(NextEvent::Idle),
-            },
-            None => tokio::select! {
-                biased;
-                _ = &mut shutdown_rx => None,
-                cmd = rx.recv() => cmd.map(NextEvent::Command),
-            },
+        let next = tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => None,
+            cmd = rx.recv() => cmd,
+        };
+        // Shutdown signal OR all senders dropped: graceful exit.
+        let Some((cmd, caller_span)) = next else {
+            break;
         };
 
-        match next {
-            Some(NextEvent::Command((cmd, caller_span))) => {
-                // `Instrument`, not `Span::enter`: an `Entered` guard held
-                // across an `.await` bleeds the caller's span onto
-                // whatever the runtime schedules next on this thread.
-                trace!(target: "clickhouse::worker", worker = name, "handling command");
-                // Shutdown interrupts a command in flight: one waiting on a
-                // silent peer with no deadline would otherwise outlive the
-                // pool that recycled it, socket and all.
-                tokio::select! {
-                    biased;
-                    _ = &mut shutdown_rx => {
-                        debug!(target: "clickhouse::worker", worker = name, "shutdown interrupted a command");
-                        break;
-                    }
-                    () = worker.handle(cmd).instrument(caller_span) => {}
-                }
+        // `Instrument`, not `Span::enter`: an `Entered` guard held
+        // across an `.await` bleeds the caller's span onto
+        // whatever the runtime schedules next on this thread.
+        trace!(target: "clickhouse::worker", worker = name, "handling command");
+        // Shutdown interrupts a command in flight: one waiting on a
+        // silent peer with no deadline would otherwise outlive the
+        // pool that recycled it, socket and all.
+        tokio::select! {
+            biased;
+            _ = &mut shutdown_rx => {
+                debug!(target: "clickhouse::worker", worker = name, "shutdown interrupted a command");
+                break;
             }
-            Some(NextEvent::Idle) => {
-                trace!(target: "clickhouse::worker", worker = name, "idle tick");
-                worker.on_idle().await;
-            }
-            None => break, // shutdown signal OR all senders dropped -- graceful exit
+            () = worker.handle(cmd).instrument(caller_span) => {}
         }
     }
 
@@ -274,22 +222,16 @@ async fn run<W: CommandWorker>(
     debug!(target: "clickhouse::worker", worker = name, "exited");
 }
 
-enum NextEvent<C> {
-    Command((C, Span)),
-    Idle,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
     use tokio::sync::{Notify, oneshot};
 
     /// Toy worker: a counter with increment/get/wait-for-shutdown.
     struct Counter {
         n: u64,
-        idle_ticks: Arc<AtomicU64>,
         on_shutdown_fired: Arc<Notify>,
     }
 
@@ -315,18 +257,6 @@ mod tests {
             std::future::ready(())
         }
 
-        fn idle_interval(&self) -> Option<Duration> {
-            // Fast tick for tests; real workers use seconds.
-            Some(Duration::from_millis(20))
-        }
-
-        fn on_idle(&mut self) -> impl Future<Output = ()> + Send + '_ {
-            let counter = self.idle_ticks.clone();
-            async move {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
         fn on_shutdown(&mut self) -> impl Future<Output = ()> + Send + '_ {
             let notify = self.on_shutdown_fired.clone();
             async move {
@@ -340,7 +270,6 @@ mod tests {
         let control = spawn(
             Counter {
                 n: 0,
-                idle_ticks: Arc::new(AtomicU64::new(0)),
                 on_shutdown_fired: Arc::new(Notify::new()),
             },
             8,
@@ -362,7 +291,6 @@ mod tests {
         let control = spawn(
             Counter {
                 n: 0,
-                idle_ticks: Arc::new(AtomicU64::new(0)),
                 on_shutdown_fired: Arc::new(Notify::new()),
             },
             8,
@@ -380,37 +308,12 @@ mod tests {
         control.shutdown().await.unwrap();
     }
 
-    // Paused time: on a loaded host a real 120 ms sleep can see two 20 ms ticks.
-    #[tokio::test(start_paused = true)]
-    async fn idle_ticks_fire_when_quiet() {
-        let idle_ticks = Arc::new(AtomicU64::new(0));
-        let control = spawn(
-            Counter {
-                n: 0,
-                idle_ticks: idle_ticks.clone(),
-                on_shutdown_fired: Arc::new(Notify::new()),
-            },
-            8,
-        );
-
-        // Wait long enough for several ticks.
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let ticks = idle_ticks.load(Ordering::Relaxed);
-        assert!(
-            ticks >= 3,
-            "expected several idle ticks within 120 ms, got {ticks}"
-        );
-
-        control.shutdown().await.unwrap();
-    }
-
     #[tokio::test]
     async fn on_shutdown_fires_when_handles_dropped() {
         let notify = Arc::new(Notify::new());
         let control = spawn(
             Counter {
                 n: 0,
-                idle_ticks: Arc::new(AtomicU64::new(0)),
                 on_shutdown_fired: notify.clone(),
             },
             8,
@@ -431,7 +334,6 @@ mod tests {
         let control = spawn(
             Counter {
                 n: 0,
-                idle_ticks: Arc::new(AtomicU64::new(0)),
                 on_shutdown_fired: notify.clone(),
             },
             8,
@@ -450,11 +352,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_after_shutdown_returns_send_error_with_command() {
+    async fn send_after_shutdown_returns_send_error() {
         let control = spawn(
             Counter {
                 n: 0,
-                idle_ticks: Arc::new(AtomicU64::new(0)),
                 on_shutdown_fired: Arc::new(Notify::new()),
             },
             8,
@@ -464,8 +365,6 @@ mod tests {
 
         let result = handle.send(CounterCmd::Inc).await;
         assert!(result.is_err(), "send after shutdown should fail");
-        // The original command is preserved for caller-side recovery.
-        let SendError(_cmd) = result.unwrap_err();
     }
 
     #[test]
@@ -477,7 +376,7 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WorkerControl<()>>();
         assert_send_sync::<WorkerHandle<()>>();
-        assert_send_sync::<SendError<()>>();
+        assert_send_sync::<SendError>();
     }
 
     /// A command that never finishes, as a socket read with no deadline does,
