@@ -5,7 +5,7 @@
 if command -v hyperi-ci >/dev/null 2>&1; then
     hyperi-ci check-commit "$1"
 elif command -v uvx >/dev/null 2>&1; then
-    uvx hyperi-ci check-commit "$1"
+    uvx --python 3.15 hyperi-ci check-commit "$1"
 else
     echo "Warning: hyperi-ci not found -- skipping commit validation" >&2
     exit 0
