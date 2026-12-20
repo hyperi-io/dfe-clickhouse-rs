@@ -3,6 +3,20 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [0.1.12](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.11...v0.1.12) (2026-12-20)
+
+### Bug Fixes
+
+* **ci:** grant id-token write for release signing ([853b569](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/853b569ddad3446486331840462bcb8ae77e437c))
+* **ci:** pin Python 3.15 in the commit-msg hook's uvx fallback ([7ff1d76](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/7ff1d76015dd818d31dc014ac45c16c7295a5470))
+* **deps:** accept the chrono unmaintained advisory ([5f01b97](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/5f01b97baf37ae208810bd41b66abbc28e1441d4))
+* **deps:** update Rust to v1.100.1 ([b2a21b2](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/b2a21b2046f69e6b8174f75587b03e784ceeeb3b))
+* **deps:** update rust-dependencies ([96ef63d](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/96ef63d29ce2659dd6abb47b5936b9ae11c72426))
+* **deps:** update rustls ([e006b8b](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/e006b8b36277a473ed265fcc71d75fd7c8d56582))
+* **docs:** set the house diagram frontmatter ([99a646f](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/99a646f6d20987d949df3be6c21cfccc29beae15))
+* remove duplicated and dead internals ([52119b3](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/52119b3bdfb91f5b42303bc73938bb6092482bf5)), closes [#57](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/57)
+* **tcp:** read each Tuple element's serialisation kind ([#47](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/47)) ([1f74c19](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/1f74c19ccc6649e1678be37de41484a071af0eea))
+
 ## [0.1.11](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.10...v0.1.11) (2026-11-11)
 
 ### Bug Fixes
