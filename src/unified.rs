@@ -15,7 +15,11 @@
 //! gets there by asking the server for the same wire shape the TCP handshake
 //! negotiates; see [`UnifiedClient::fetch_columns`].
 
+use std::pin::Pin;
+use std::task::{Context, Poll, ready};
+
 use clickhouse::Client;
+use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 
 use crate::error::Result;
 use crate::native::decode::{decode_block, read_block_info_after};
@@ -131,7 +135,7 @@ impl UnifiedClient {
                         DBMS_TCP_PROTOCOL_VERSION.to_string(),
                     )
                     .fetch_bytes("Native")?;
-                decode_native_stream(cursor).await?
+                decode_native_stream(HttpBody(cursor)).await?
             }
             Self::Tcp(client) => client.query(sql).fetch_blocks().await?,
         };
@@ -240,6 +244,27 @@ impl Columns {
     }
 }
 
+/// An HTTP body read through its buffered side alone.
+///
+/// Upstream's `BytesCursor::poll_read` can fill part of the buffer and then
+/// return `Pending`, and tokio's integer reads drop what it filled. Its
+/// `poll_fill_buf` has no such case.
+struct HttpBody<B>(B);
+
+impl<B: AsyncBufRead + Unpin> AsyncRead for HttpBody<B> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let ready = ready!(Pin::new(&mut self.0).poll_fill_buf(cx))?;
+        let len = ready.len().min(buf.remaining());
+        buf.put_slice(&ready[..len]);
+        Pin::new(&mut self.0).consume(len);
+        Poll::Ready(Ok(()))
+    }
+}
+
 /// Decode a `FORMAT Native` body: block info, the column and row counts, then
 /// the block, repeated until the stream ends.
 ///
@@ -269,11 +294,12 @@ async fn decode_native_stream<R: ClickHouseRead>(mut r: R) -> Result<Vec<Decoded
 #[cfg(test)]
 mod tests {
     use clickhouse::test::{Mock, handlers};
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::native::DecodedColumn;
     use crate::native::io::{ClickHouseBytesWrite, ClickHouseRead, ClickHouseWrite};
     use crate::tcp::mock::{serve_one_handshake, write_schema_block, write_string_payload_block};
     use crate::tcp::protocol::ServerPacketId;
@@ -455,6 +481,73 @@ mod tests {
         );
 
         let _sock = server.await.unwrap();
+    }
+
+    /// `rows` one-element arrays, so each 8-byte offset is one more than the last.
+    fn array_body(rows: u8) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.put_var_uint(1);
+        out.push(0);
+        out.put_var_uint(2);
+        out.extend_from_slice(&(-1i32).to_le_bytes());
+        out.put_var_uint(0);
+
+        out.put_var_uint(1);
+        out.put_var_uint(u64::from(rows));
+        out.put_string("a");
+        out.put_string("Array(UInt8)");
+        out.push(0);
+        for end in 1..=u64::from(rows) {
+            out.extend_from_slice(&end.to_le_bytes());
+        }
+        out.extend(0..rows);
+        out
+    }
+
+    /// Answer one request with `body` in 13-byte chunks a pause apart, so most
+    /// chunks end inside an 8-byte offset with nothing behind them.
+    async fn serve_in_chunks(body: Vec<u8>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.set_nodelay(true).unwrap();
+            let mut request = [0; 4096];
+            let _ = sock.read(&mut request).await.unwrap();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            for chunk in body.chunks(13) {
+                let mut framed = format!("{:x}\r\n", chunk.len()).into_bytes();
+                framed.extend_from_slice(chunk);
+                framed.extend_from_slice(b"\r\n");
+                sock.write_all(&framed).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+            sock.write_all(b"0\r\n\r\n").await.unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn an_array_split_across_http_chunks_reads_whole() {
+        const ROWS: u8 = 100;
+        let url = serve_in_chunks(array_body(ROWS)).await;
+        let http = UnifiedClient::Http(Client::default().with_url(url));
+
+        let columns = http.fetch_columns("SELECT a").await.unwrap();
+
+        let [block] = columns.blocks() else {
+            panic!("one block, got {}", columns.blocks().len());
+        };
+        let Some(DecodedColumn::Array { offsets, child }) = block.column("a") else {
+            panic!("an Array column, got {:?}", block.column("a"));
+        };
+        assert_eq!(*offsets, (1..=u64::from(ROWS)).collect::<Vec<_>>());
+        let DecodedColumn::UInt8(values) = &**child else {
+            panic!("UInt8 elements, got {child:?}");
+        };
+        assert_eq!(*values, (0..ROWS).collect::<Vec<_>>());
     }
 
     #[tokio::test]
