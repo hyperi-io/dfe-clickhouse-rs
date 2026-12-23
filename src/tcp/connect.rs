@@ -140,15 +140,9 @@ pub enum ConnectKind {
         /// is validated against. `None` is the host of the endpoint being
         /// connected, which the pool fills in per endpoint.
         server_name: Option<String>,
-        /// Resolved rustls trust the pool built once and shares (cloned
-        /// `Arc`) across reconnects.
+        /// Resolved rustls trust, shared by every connection of a pool.
         config: std::sync::Arc<tokio_rustls::rustls::ClientConfig>,
     },
-    /// A TLS trust was configured but could not be resolved. The pool
-    /// still builds (so we never silently downgrade the transport or
-    /// broaden trust), but every connection attempt fails closed here.
-    #[cfg(feature = "tls")]
-    TlsFailClosed,
 }
 
 impl ConnectKind {
@@ -171,8 +165,7 @@ impl ConnectKind {
             Self::Tls {
                 server_name: Some(_),
                 ..
-            }
-            | Self::TlsFailClosed => Cow::Borrowed(self),
+            } => Cow::Borrowed(self),
             Self::Plain => Cow::Borrowed(self),
         }
     }
@@ -196,9 +189,9 @@ pub(crate) fn endpoint_host(endpoint: &str) -> &str {
 ///
 /// # Errors
 ///
-/// [`Error::Custom`] when a configured TLS trust could not be resolved
-/// or the SNI is malformed, [`crate::Error::ServerException`] when the
-/// server rejects the Hello, and I/O errors from the connect itself.
+/// [`Error::Custom`] when the SNI is malformed,
+/// [`crate::Error::ServerException`] when the server rejects the Hello, and
+/// I/O errors from the connect itself.
 pub async fn open_handshaken(
     addr: SocketAddr,
     kind: &ConnectKind,
@@ -215,14 +208,6 @@ pub async fn open_handshaken(
         } => {
             let name = server_name.clone().unwrap_or_else(|| addr.ip().to_string());
             connect_tls(addr, &name, config.clone()).await?
-        }
-        #[cfg(feature = "tls")]
-        ConnectKind::TlsFailClosed => {
-            return Err(Error::Custom(
-                "tcp: TLS trust was configured but could not be resolved; \
-                 refusing to connect with default trust"
-                    .into(),
-            ));
         }
     };
     let hello = handshake(&mut stream, cfg).await?;
