@@ -421,6 +421,17 @@ async fn every_type_decodes_identically_on_both_transports() {
         }
     }
 
+    // Long enough that the offsets span many HTTP body chunks.
+    for sql in [
+        "SELECT [(number, '')] AS c FROM numbers(10000)",
+        "SELECT range(number % 3) AS c FROM numbers(20000)",
+        "SELECT map(number, number % 7) AS c FROM numbers(20000)",
+    ] {
+        if let Err(e) = same_on_both(&tcp, &http, sql).await {
+            failures.push(format!("{sql}: {e}"));
+        }
+    }
+
     // Stop before asserting: a panic would skip the teardown.
     server.stop().await;
     assert!(
@@ -429,6 +440,25 @@ async fn every_type_decodes_identically_on_both_transports() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Read column `c` of `sql` on both transports and compare the two.
+async fn same_on_both(tcp: &UnifiedClient, http: &UnifiedClient, sql: &str) -> Result<(), String> {
+    let over_tcp = tcp
+        .fetch_columns(sql)
+        .await
+        .map_err(|e| format!("tcp SELECT failed: {e}"))?;
+    let over_http = http
+        .fetch_columns(sql)
+        .await
+        .map_err(|e| format!("http SELECT failed: {e}"))?;
+
+    let (t, h) = (rendered(&over_tcp, "c")?, rendered(&over_http, "c")?);
+    if t == h {
+        Ok(())
+    } else {
+        Err(format!("tcp {t:.200} != http {h:.200}"))
+    }
 }
 
 /// Create, fill and read one case on both transports.
@@ -453,22 +483,7 @@ async fn run_case(
         .await
         .map_err(|e| format!("INSERT rejected: {e}"))?;
 
-    let sql = format!("SELECT c FROM {table}");
-    let over_tcp = tcp
-        .fetch_columns(&sql)
-        .await
-        .map_err(|e| format!("tcp SELECT failed: {e}"))?;
-    let over_http = http
-        .fetch_columns(&sql)
-        .await
-        .map_err(|e| format!("http SELECT failed: {e}"))?;
-
-    let (t, h) = (rendered(&over_tcp, "c")?, rendered(&over_http, "c")?);
-    if t == h {
-        Ok(())
-    } else {
-        Err(format!("tcp {t} != http {h}"))
-    }
+    same_on_both(tcp, http, &format!("SELECT c FROM {table}")).await
 }
 
 /// Columns whose wire representation this test pins, as
