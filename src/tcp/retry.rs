@@ -418,7 +418,7 @@ mod tests {
                     ..PoolConfig::default()
                 },
                 #[cfg(feature = "tls")]
-                crate::tcp::pool::TcpTls::NotConfigured,
+                crate::tls::TlsConfigSource::default(),
             )
             .expect("test pool builds"),
         );

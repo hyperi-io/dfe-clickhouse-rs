@@ -253,7 +253,8 @@ impl TcpClient {
         self
     }
 
-    /// Supply a declarative trust description, resolved at pool build.
+    /// Supply a declarative trust description. The first connection reads it on
+    /// tokio's blocking pool, and one that cannot be read fails the connection.
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn with_tls_trust(mut self, trust: crate::tls::TlsTrust) -> Self {
@@ -271,16 +272,6 @@ impl TcpClient {
     /// so deadpool's only documented build failure is unreachable.
     pub fn pool(&self) -> &Arc<NativePool> {
         self.pool.get_or_init(|| {
-            #[cfg(feature = "tls")]
-            let tls = match &self.tls {
-                None => crate::tcp::pool::TcpTls::NotConfigured,
-                Some(src) => match crate::tls::build_client_config(src) {
-                    Ok(cfg) => crate::tcp::pool::TcpTls::Resolved(cfg),
-                    // Fail closed: a configured-but-unresolvable trust must
-                    // never fall back to broad default anchors.
-                    Err(_) => crate::tcp::pool::TcpTls::ConfiguredButFailed,
-                },
-            };
             // deadpool's only documented build failure is NoRuntimeSpecified,
             // which `build_pool` rules out by always supplying Runtime::Tokio1.
             #[allow(clippy::expect_used)]
@@ -291,7 +282,7 @@ impl TcpClient {
                     self.config.handshake.clone(),
                     self.config.pool,
                     #[cfg(feature = "tls")]
-                    tls,
+                    self.tls.clone().unwrap_or_default(),
                 )
                 .expect("tcp: pool build failed despite Runtime::Tokio1 being set"),
             )
@@ -533,6 +524,60 @@ mod tests {
             Some(TlsConfigSource::Trust(t)) => assert!(t.exclusive),
             other => panic!("with_tls_trust must store a Trust source, got {other:?}"),
         }
+    }
+
+    /// A CA file that is slow to read does not stop the runtime. The file is a
+    /// FIFO, whose read ends only when the writer below closes it, and the one
+    /// worker thread has to answer that writer while the read is still open.
+    #[cfg(all(feature = "tls", unix))]
+    #[tokio::test]
+    async fn a_slow_trust_read_leaves_the_runtime_running() {
+        use std::io::Write as _;
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let made = std::process::Command::new("mkfifo").arg(&ca).status();
+        assert!(made.unwrap().success(), "mkfifo");
+
+        let (reading, read_began) = tokio::sync::oneshot::channel();
+        let (answer, answered) = mpsc::channel();
+        let fifo = ca.clone();
+        let writer = std::thread::spawn(move || {
+            // Opening a FIFO to write waits for its reader.
+            let mut file = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
+            reading.send(()).unwrap();
+            let ran = answered.recv_timeout(Duration::from_secs(5)).is_ok();
+            file.write_all(include_bytes!("../testdata/test_ca.pem"))
+                .unwrap();
+            ran
+        });
+
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refusing = dead.local_addr().unwrap().to_string();
+        drop(dead);
+        let client =
+            TcpClient::new_tls(refusing, "localhost").with_tls_trust(crate::tls::TlsTrust {
+                extra_roots: vec![ca],
+                exclusive: true,
+                ..crate::tls::TlsTrust::default()
+            });
+        let ping = tokio::spawn(async move { client.ping().await });
+        tokio::time::timeout(Duration::from_secs(10), read_began)
+            .await
+            .expect("the ping reads the CA file")
+            .unwrap();
+        let _ = answer.send(());
+
+        let err = ping.await.unwrap().expect_err("nothing listens there");
+        assert!(
+            writer.join().unwrap(),
+            "the runtime was blocked for the whole read"
+        );
+        assert!(
+            crate::tcp::retry::is_retriable_transport(&err),
+            "the trust loaded and the endpoint was dialled, got: {err}"
+        );
     }
 
     /// `(addr, server_name, name every endpoint is held to)`: the address's own

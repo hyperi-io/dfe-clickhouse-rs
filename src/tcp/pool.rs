@@ -38,6 +38,8 @@ use crate::tcp::connect::{self, ConnectKind};
 use crate::tcp::connection_actor::{ActorConfig, ConnectionActor, ConnectionHandle};
 use crate::tcp::handshake::HandshakeConfig;
 use crate::tcp::retry::RetryPolicy;
+#[cfg(feature = "tls")]
+use crate::tls::{SharedTls, TlsConfigSource};
 
 /// Default maximum number of pooled TCP connections per pool.
 ///
@@ -96,7 +98,10 @@ pub struct TcpConnectionManager {
     /// Plain TCP vs TLS selection. Carries the SNI on the TLS arm so
     /// the manager re-uses the same name across reconnects without
     /// having to re-derive it from the address.
-    pub kind: ConnectKind,
+    pub kind: ConnectKindConfig,
+    /// The trust the TLS arm connects with, read by the first `create`.
+    #[cfg(feature = "tls")]
+    pub(crate) tls: SharedTls,
     /// Handshake parameters (database, credentials, client name,
     /// chunked-mode preference). Cloned into each `create` call so
     /// the manager itself stays cheap to share across the pool.
@@ -121,6 +126,7 @@ impl TcpConnectionManager {
     async fn connect_endpoint(
         &self,
         endpoint: &str,
+        kind: &ConnectKind,
         budget: Option<Duration>,
     ) -> Result<ConnectionHandle> {
         let began = tokio::time::Instant::now();
@@ -128,7 +134,7 @@ impl TcpConnectionManager {
             .await
             .map_err(|e| Error::Connect(format!("tcp: cannot resolve {endpoint:?}: {e}")))?
             .collect();
-        let kind = self.kind.for_endpoint(endpoint);
+        let kind = kind.for_endpoint(endpoint);
         let budget = budget.map(|b| b.saturating_sub(began.elapsed()));
         self.connect_first(endpoint, addrs, &kind, budget).await
     }
@@ -267,6 +273,23 @@ impl managed::Manager for TcpConnectionManager {
                 "tcp: no endpoints configured for this pool".to_string(),
             ));
         }
+        // A trust that cannot be read is an error, never a fall back to the
+        // default anchors. Its read is outside the budget, because a slow disk
+        // is not a slow endpoint.
+        let kind = match &self.kind {
+            ConnectKindConfig::Plain => ConnectKind::Plain,
+            #[cfg(feature = "tls")]
+            ConnectKindConfig::Tls { server_name } => ConnectKind::Tls {
+                server_name: server_name.clone(),
+                config: self.tls.config().await?,
+            },
+            #[cfg(not(feature = "tls"))]
+            ConnectKindConfig::Tls { .. } => {
+                return Err(Error::Custom(
+                    "tcp: TLS requested but the `tls` feature is not enabled".into(),
+                ));
+            }
+        };
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         let began = tokio::time::Instant::now();
         let mut best_err: Option<Error> = None;
@@ -280,7 +303,8 @@ impl managed::Manager for TcpConnectionManager {
                     }
                     let slice = endpoint_slice(remaining, n - i);
                     // The outer bound also covers name resolution.
-                    tokio::time::timeout(slice, self.connect_endpoint(endpoint, Some(slice)))
+                    let attempt = self.connect_endpoint(endpoint, &kind, Some(slice));
+                    tokio::time::timeout(slice, attempt)
                         .await
                         .unwrap_or_else(|_| {
                             Err(Error::Connect(format!(
@@ -288,7 +312,7 @@ impl managed::Manager for TcpConnectionManager {
                             )))
                         })
                 }
-                None => self.connect_endpoint(endpoint, None).await,
+                None => self.connect_endpoint(endpoint, &kind, None).await,
             };
             match outcome {
                 Ok(handle) => return Ok(handle),
@@ -454,7 +478,7 @@ pub struct TcpClientConfig {
 /// without `tls` cannot construct it. `Client` holds
 /// the choice unconditionally so its struct shape is identical
 /// across feature configurations -- the conversion to `ConnectKind`
-/// happens at pool-build time, where the feature gate is in scope.
+/// happens at connect time, where the feature gate is in scope.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub enum ConnectKindConfig {
@@ -462,7 +486,7 @@ pub enum ConnectKindConfig {
     #[default]
     Plain,
     /// TLS over TCP. Held even when `tls` is off so the
-    /// struct layout stays stable; pool build then returns an error
+    /// struct layout stays stable; connecting then returns an error
     /// if the feature is missing rather than silently downgrading to
     /// plain.
     Tls {
@@ -473,30 +497,12 @@ pub enum ConnectKindConfig {
     },
 }
 
-/// Build-time TLS intent for the TCP pool's connect path.
-///
-/// Distinguishes "no trust was configured" (-> default anchors are fine)
-/// from "a trust WAS configured but could not be resolved" (-> fail
-/// closed, never silently fall back to broad default trust). Carried as
-/// a build-time-only input rather than on `PoolConfig` because it is not
-/// a runtime dial.
-#[cfg(feature = "tls")]
-#[non_exhaustive]
-pub enum TcpTls {
-    /// Caller never customised trust. The TLS arm resolves the default
-    /// native+webpki anchors (happy path).
-    NotConfigured,
-    /// A trust was configured and resolved to this config.
-    Resolved(std::sync::Arc<tokio_rustls::rustls::ClientConfig>),
-    /// A trust WAS configured but failed to resolve. Refuse to build a
-    /// TLS pool rather than fall back to broad default trust.
-    ConfiguredButFailed,
-}
-
 /// Build a TCP connection pool over the supplied endpoint list,
 /// handshake config, and dials. `Runtime::Tokio1` is supplied
 /// unconditionally, because deadpool refuses to build once any timeout
 /// is set without it.
+///
+/// Building reads no file: a TLS pool loads `tls` with its first connection.
 ///
 /// # Panics
 ///
@@ -510,62 +516,23 @@ pub enum TcpTls {
 /// fails. Its only documented failure is `NoRuntimeSpecified`, which
 /// supplying a runtime rules out; the mapping is explicit so a future
 /// deadpool build failure surfaces typed rather than as a panic.
-// The `Tls` arm moves `server_name` out of `kind`; without that feature the
-// only arm is a unit variant, so nothing consumes it.
-#[cfg_attr(not(feature = "tls"), allow(clippy::needless_pass_by_value))]
 pub fn build_pool(
     endpoints: Vec<String>,
     kind: ConnectKindConfig,
     config: HandshakeConfig,
     pool_cfg: PoolConfig,
-    // Build-time TLS intent from the `Client` (its `with_tls_*`
-    // builders, or `with_tls_config`). See [`TcpTls`]. Carried as a
-    // separate arg rather than on `PoolConfig` because it is a build-
-    // time-only input, not a runtime dial.
-    #[cfg(feature = "tls")] tls: TcpTls,
+    #[cfg(feature = "tls")] tls: TlsConfigSource,
 ) -> Result<NativePool> {
     assert!(
         !endpoints.is_empty(),
         "build_pool requires a non-empty endpoint list"
     );
-    let kind = match kind {
-        ConnectKindConfig::Plain => ConnectKind::Plain,
-        // Resolve the shared trust to one ClientConfig at pool build.
-        // Fail-closed: a configured-but-unresolved trust must NOT fall
-        // back to default anchors (that would silently broaden trust).
-        // It builds a TlsFailClosed pool rather than erroring here, so a
-        // builder chain like `tcp_tls().with_tls_roots_exclusive()
-        // .try_with_tls_root_ca(..)` does not panic on the transient
-        // unresolved state -- the refusal surfaces at connect time, never
-        // as a silent downgrade to plain/HTTP or to default trust.
-        #[cfg(feature = "tls")]
-        ConnectKindConfig::Tls { server_name } => match tls {
-            TcpTls::Resolved(config) => ConnectKind::Tls {
-                server_name,
-                config,
-            },
-            TcpTls::NotConfigured => {
-                let config = crate::tls::build_client_config(&crate::tls::TlsConfigSource::Trust(
-                    crate::tls::TlsTrust::default(),
-                ))?;
-                ConnectKind::Tls {
-                    server_name,
-                    config,
-                }
-            }
-            TcpTls::ConfiguredButFailed => ConnectKind::TlsFailClosed,
-        },
-        #[cfg(not(feature = "tls"))]
-        ConnectKindConfig::Tls { .. } => {
-            return Err(Error::Custom(
-                "tcp: TLS requested but the `tls` feature is not enabled".into(),
-            ));
-        }
-    };
     let manager = TcpConnectionManager {
         endpoints,
         next: Arc::new(AtomicUsize::new(0)),
         kind,
+        #[cfg(feature = "tls")]
+        tls: SharedTls::new(tls),
         config,
         max_lifetime: pool_cfg.max_lifetime,
         read_timeout: pool_cfg.read_timeout,
@@ -957,7 +924,9 @@ mod tests {
         TcpConnectionManager {
             endpoints,
             next: Arc::new(AtomicUsize::new(0)),
-            kind: ConnectKind::Plain,
+            kind: ConnectKindConfig::Plain,
+            #[cfg(feature = "tls")]
+            tls: SharedTls::default(),
             config: HandshakeConfig::default(),
             max_lifetime: None,
             read_timeout: None,
@@ -1240,33 +1209,45 @@ mod tests {
         );
     }
 
-    /// Fail-closed: a TLS pool whose trust was configured but failed to
-    /// resolve (`TcpTls::ConfiguredButFailed`) BUILDS (so a transient
-    /// unresolved state mid-builder-chain does not panic, and we never
-    /// silently downgrade the transport), but its connect kind is
-    /// `TlsFailClosed` so every connection attempt refuses rather than
-    /// falling back to default native+webpki anchors.
+    /// Fail closed: a CA file that cannot be read stops every connection with
+    /// an error naming it, before anything is dialled, and the pool reads it
+    /// again on the next acquire.
     #[cfg(feature = "tls")]
     #[tokio::test]
-    async fn tls_pool_fails_closed_when_configured_trust_unresolved() {
+    async fn an_unreadable_ca_file_refuses_to_connect_until_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let refusing = dead.local_addr().unwrap().to_string();
+        drop(dead);
         let pool = build_pool(
-            vec!["127.0.0.1:9440".to_string()],
-            ConnectKindConfig::Tls {
-                server_name: Some("example.invalid".to_string()),
-            },
+            vec![refusing],
+            ConnectKindConfig::Tls { server_name: None },
             HandshakeConfig::default(),
             PoolConfig::default(),
-            TcpTls::ConfiguredButFailed,
+            TlsConfigSource::Trust(crate::tls::TlsTrust {
+                extra_roots: vec![ca.clone()],
+                exclusive: true,
+                ..crate::tls::TlsTrust::default()
+            }),
         )
-        .expect("configured-but-failed trust still BUILDS a (fail-closed) pool");
-        // Connecting must refuse -- fail closed, no default-trust fallback.
+        .expect("a pool builds without reading its trust");
+
         let Err(err) = pool.get().await else {
-            panic!("a fail-closed TLS pool must refuse to connect")
+            panic!("an unreadable CA file must refuse to connect")
         };
-        let msg = format!("{err}");
         assert!(
-            msg.contains("refusing to connect with default trust"),
-            "expected fail-closed connect error, got: {msg}"
+            err.to_string().contains(&ca.display().to_string()),
+            "the error must name the CA file, got: {err}"
+        );
+
+        std::fs::write(&ca, include_str!("../testdata/test_ca.pem")).unwrap();
+        let Err(managed::PoolError::Backend(err)) = pool.get().await else {
+            panic!("nothing listens on the endpoint")
+        };
+        assert!(
+            crate::tcp::retry::is_retriable_transport(&err),
+            "with the file there the endpoint is dialled, got: {err}"
         );
     }
 
@@ -1309,12 +1290,12 @@ mod tests {
         }
     }
 
-    /// A loopback TLS server whose certificate the returned client kind does
+    /// A loopback TLS server whose certificate the returned client config does
     /// not trust, so every handshake fails with a certificate refusal.
     #[cfg(feature = "tls")]
     async fn untrusted_tls_endpoint() -> (
         std::net::SocketAddr,
-        ConnectKind,
+        std::sync::Arc<rustls::ClientConfig>,
         tokio::task::JoinHandle<()>,
     ) {
         use std::sync::Arc;
@@ -1363,11 +1344,7 @@ mod tests {
                 .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-        let kind = ConnectKind::Tls {
-            server_name: Some("localhost".to_string()),
-            config: Arc::new(client_config),
-        };
-        (addr, kind, server)
+        (addr, Arc::new(client_config), server)
     }
 
     #[cfg(feature = "tls")]
@@ -1382,7 +1359,11 @@ mod tests {
     #[cfg(feature = "tls")]
     #[tokio::test]
     async fn the_error_from_the_address_that_answered_is_reported() {
-        let (answering, kind, server) = untrusted_tls_endpoint().await;
+        let (answering, config, server) = untrusted_tls_endpoint().await;
+        let kind = ConnectKind::Tls {
+            server_name: Some("localhost".to_string()),
+            config,
+        };
 
         // A closed port on ::1: refused where IPv6 is up, unreachable where not.
         let closed = match TcpListener::bind("[::1]:0").await {
@@ -1415,7 +1396,7 @@ mod tests {
     #[cfg(feature = "tls")]
     #[tokio::test]
     async fn create_reports_the_endpoint_that_answered() {
-        let (answering, kind, server) = untrusted_tls_endpoint().await;
+        let (answering, config, server) = untrusted_tls_endpoint().await;
         let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let refusing = dead.local_addr().unwrap().to_string();
         drop(dead);
@@ -1426,7 +1407,10 @@ mod tests {
             vec![answering.to_string(), refusing.clone()],
         ] {
             let mut mgr = manager_over(endpoints.clone());
-            mgr.kind = kind.clone();
+            mgr.kind = ConnectKindConfig::Tls {
+                server_name: Some("localhost".to_string()),
+            };
+            mgr.tls = SharedTls::new(TlsConfigSource::Explicit(Arc::clone(&config)));
             match mgr.create().await {
                 Err(err) if is_certificate_refusal(&err) => {}
                 Err(err) => wrong.push(format!("{endpoints:?}: {err}")),
