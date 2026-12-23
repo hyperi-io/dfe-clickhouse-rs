@@ -31,7 +31,7 @@ use rustls_pki_types::pem::PemObject;
 use crate::error::{Error, Result};
 
 /// Declarative trust description, resolved to a [`rustls::ClientConfig`]
-/// at transport-build time.
+/// by the first connection.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct TlsTrust {
@@ -68,8 +68,44 @@ impl Default for TlsTrust {
 pub enum TlsConfigSource {
     /// A config the caller built; used as-is, nothing here inspects it.
     Explicit(Arc<rustls::ClientConfig>),
-    /// A trust description resolved to a config at transport-build time.
+    /// A trust description, resolved to a config by the first connection.
     Trust(TlsTrust),
+}
+
+impl Default for TlsConfigSource {
+    fn default() -> Self {
+        Self::Trust(TlsTrust::default())
+    }
+}
+
+/// A [`TlsConfigSource`] resolved once and shared by a pool's connections.
+#[derive(Debug, Default)]
+pub(crate) struct SharedTls {
+    source: TlsConfigSource,
+    resolved: tokio::sync::OnceCell<Arc<rustls::ClientConfig>>,
+}
+
+impl SharedTls {
+    pub(crate) fn new(source: TlsConfigSource) -> Self {
+        Self {
+            source,
+            resolved: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    /// The resolved config. The read runs on the blocking pool, and a failed
+    /// one is not kept, so the next connection reads the files again.
+    pub(crate) async fn config(&self) -> Result<Arc<rustls::ClientConfig>> {
+        self.resolved
+            .get_or_try_init(|| async {
+                let source = self.source.clone();
+                tokio::task::spawn_blocking(move || build_client_config(&source))
+                    .await
+                    .map_err(|e| Error::Custom(format!("tls: loading the trust store: {e}")))?
+            })
+            .await
+            .cloned()
+    }
 }
 
 /// `AppendCertsFromPEM` analog: read `path`, best-effort parse every PEM
@@ -145,6 +181,9 @@ fn build_config_with_roots(roots: RootCertStore) -> Result<Arc<rustls::ClientCon
 }
 
 /// Resolve a [`TlsConfigSource`] into a ready [`rustls::ClientConfig`].
+///
+/// A [`TlsConfigSource::Trust`] reads certificate files, so async code calls
+/// this inside `spawn_blocking`.
 ///
 /// # Errors
 ///
