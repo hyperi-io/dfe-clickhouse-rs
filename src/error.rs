@@ -187,34 +187,76 @@ impl Error {
         }
     }
 
+    /// The server's exception code, whether it arrived typed over TCP, as the
+    /// `Code: N` head of an HTTP [`Error::BadResponse`] or inside a dynamic
+    /// insert failure. `None` when the server sent none.
+    #[must_use]
+    pub fn server_code(&self) -> Option<i32> {
+        match self {
+            Self::ServerException { code, .. } => Some(*code),
+            Self::BadResponse(body) => bad_response_code(body),
+            #[cfg(feature = "dynamic")]
+            Self::Dynamic(e) => e.server_code(),
+            _ => None,
+        }
+    }
+
     /// ClickHouse error codes considered transient for retry. See
     /// `src/Common/ErrorCodes.cpp` upstream for the canonical list.
     /// Conservative -- false negatives are expected, false positives
     /// should be rare. Each entry names its upstream macro.
+    ///
+    /// Three kinds are left out for a caller to add. A cancelled query (394,
+    /// 735) was stopped on purpose. A full or failing disk, an OS fault, a lost
+    /// replica set and a failed replicated DDL (204, 243, 415, 425, 571) need
+    /// someone to act. `S3_ERROR`, `AZURE_BLOB_STORAGE_ERROR` and
+    /// `POCO_EXCEPTION` (499, 500, 1000) also cover permanent failures such as
+    /// a rejected credential.
     #[must_use]
     pub fn is_retriable_code(code: i32) -> bool {
         matches!(
             code,
+            // CANNOT_READ_FROM_SOCKET, CANNOT_WRITE_TO_SOCKET
+            95 | 96 |
             // TIMEOUT_EXCEEDED
             159 |
             // TOO_SLOW (merge queue lag; usually transient)
             160 |
+            // CANNOT_ALLOCATE_MEMORY
+            173 |
+            // DNS_ERROR
+            198 |
+            // QUOTA_EXCEEDED (the quota interval resets)
+            201 |
             // TOO_MANY_SIMULTANEOUS_QUERIES
             202 |
+            // NO_FREE_CONNECTION
+            203 |
             // SOCKET_TIMEOUT
             209 |
             // NETWORK_ERROR
             210 |
+            // NO_ZOOKEEPER (the Keeper session is being re-opened)
+            225 |
             // ABORTED (operator KILL or shutdown -- replayable on
             // another node)
             236 |
             // MEMORY_LIMIT_EXCEEDED (often transient under brief
             // memory pressure)
             241 |
+            // TABLE_IS_READ_ONLY (a replica without its Keeper session)
+            242 |
+            // UNEXPECTED_ZOOKEEPER_ERROR
+            244 |
             // TOO_MANY_PARTS (transient under heavy ingest)
             252 |
+            // NO_ACTIVE_REPLICAS
+            254 |
             // ALL_CONNECTION_TRIES_FAILED
             279 |
+            // TOO_FEW_LIVE_REPLICAS, UNSATISFIED_QUORUM_FOR_PREVIOUS_WRITE,
+            // REPLICA_IS_NOT_IN_QUORUM (a quorum short of a replica)
+            285 | 286 | 289 |
             // LIMIT_EXCEEDED (transient quota)
             290 |
             // UNKNOWN_STATUS_OF_INSERT (the "did my INSERT land?"
@@ -225,15 +267,34 @@ impl Error {
             // RECEIVED_ERROR_TOO_MANY_REQUESTS (server proxied a 429
             // from a downstream resource -- S3, Kafka, HTTP storage)
             364 |
+            // ALL_REPLICAS_ARE_STALE
+            369 |
             // PART_IS_TEMPORARILY_LOCKED (mutate/merge contention)
             384 |
+            // REPLICA_STATUS_CHANGED (the replica lost its Keeper session
+            // mid-insert)
+            416 |
             // CANNOT_SCHEDULE_TASK (task scheduler full)
             439 |
             // DEADLOCK_AVOIDED (server-side avoidance; succeeds on retry)
             473 |
+            // NOT_A_LEADER
+            529 |
+            // DISTRIBUTED_TOO_MANY_PENDING_BYTES
+            574 |
             // UNKNOWN_STATUS_OF_TRANSACTION (transaction analogue of
             // UNKNOWN_STATUS_OF_INSERT -- same "did it land?" ambiguity)
             659 |
+            // USER_SESSION_LIMIT_EXCEEDED
+            700 |
+            // TABLE_IS_BEING_RESTARTED
+            733 |
+            // PART_IS_LOCKED
+            738 |
+            // SERVER_OVERLOADED
+            745 |
+            // TCP_CONNECTION_LIMIT_REACHED, HTTP_CONNECTION_LIMIT_REACHED
+            749 | 762 |
             // TOO_MANY_UNAVAILABLE_SHARDS (transient cluster condition)
             904 |
             // KEEPER_EXCEPTION (replicated-metadata hiccup)
@@ -244,7 +305,7 @@ impl Error {
 
 /// The server code heading a `Code: N` body, the form upstream gives every HTTP
 /// rejection, whether or not a `. DB::Exception: ...` message follows it.
-pub(crate) fn bad_response_code(body: &str) -> Option<i32> {
+fn bad_response_code(body: &str) -> Option<i32> {
     let rest = body.trim_start().strip_prefix("Code: ")?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
@@ -298,27 +359,87 @@ mod tests {
             ]
         };
 
-        // Sampled from the retriable table -- known transient codes.
+        // The whole retriable table.
         for &code in &[
-            159i32, 160, 202, 209, 210, 236, 241, 252, 279, 290, 319, 364, 384, 439, 473, 659, 904,
-            999,
+            95i32, 96, 159, 160, 173, 198, 201, 202, 203, 209, 210, 225, 236, 241, 242, 244, 252,
+            254, 279, 285, 286, 289, 290, 319, 364, 369, 384, 416, 439, 473, 529, 574, 659, 700,
+            733, 738, 745, 749, 762, 904, 999,
         ] {
             for e in forms(code) {
                 assert!(e.is_retriable(), "{e:?} should be retriable");
+                assert_eq!(e.server_code(), Some(code), "{e:?}");
             }
         }
 
-        // Sampled known-not-retriable codes (auth, schema, parse).
-        for &code in &[36i32, 60, 117, 192, 195, 469] {
+        // Auth, schema and parse rejections, then the codes the table's docs
+        // name as left out.
+        for &code in &[
+            36i32, 60, 117, 192, 195, 469, 204, 243, 394, 415, 425, 499, 500, 571, 735, 1000,
+        ] {
             for e in forms(code) {
                 assert!(!e.is_retriable(), "{e:?} should NOT be retriable");
+                assert_eq!(e.server_code(), Some(code), "{e:?}");
             }
         }
 
         // A body that carries no code, or only looks like one, stays terminal.
         for body in ["", "502 Bad Gateway", "Code: x", "Code: -1", "code: 241"] {
-            assert!(!Error::BadResponse(body.into()).is_retriable(), "{body:?}");
+            let e = Error::BadResponse(body.into());
+            assert!(!e.is_retriable(), "{body:?}");
+            assert_eq!(e.server_code(), None, "{body:?}");
         }
+    }
+
+    /// The code survives the dynamic-insert wrapper, from the variant that
+    /// keeps it and from the source of the two that hold one.
+    #[cfg(feature = "dynamic")]
+    #[test]
+    fn a_dynamic_failure_keeps_the_servers_code() {
+        use crate::dynamic::DynamicError;
+
+        let source = || Box::new(Error::BadResponse("Code: 60. DB::Exception: gone".into()));
+        for (failure, code) in [
+            (
+                DynamicError::SchemaMismatch {
+                    table: "db.t".into(),
+                    message: "drift".into(),
+                    code: Some(16),
+                },
+                Some(16),
+            ),
+            (
+                DynamicError::EncodingError {
+                    column: String::new(),
+                    message: "constraint".into(),
+                    code: Some(469),
+                },
+                Some(469),
+            ),
+            (
+                DynamicError::SchemaFetch {
+                    table: "db.t".into(),
+                    source: source(),
+                },
+                Some(60),
+            ),
+            (
+                DynamicError::Transport {
+                    table: "db.t".into(),
+                    source: source(),
+                },
+                Some(60),
+            ),
+            (
+                DynamicError::EmptySchema {
+                    table: "db.t".into(),
+                },
+                None,
+            ),
+        ] {
+            assert_eq!(failure.server_code(), code, "{failure:?}");
+            assert_eq!(Error::from(failure).server_code(), code);
+        }
+        assert_eq!(Error::TimedOut.server_code(), None);
     }
 
     #[test]
@@ -357,6 +478,7 @@ mod tests {
             DynamicError::SchemaMismatch {
                 table: "db.t".into(),
                 message: "drift".into(),
+                code: None,
             },
             DynamicError::SchemaFetch {
                 table: "db.t".into(),
@@ -379,6 +501,7 @@ mod tests {
             DynamicError::EncodingError {
                 column: "c".into(),
                 message: "UInt8 value out of range".into(),
+                code: None,
             },
         ];
         for e in terminal {

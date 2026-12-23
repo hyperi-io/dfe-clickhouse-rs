@@ -2830,7 +2830,7 @@ async fn an_http_dynamic_insert_streams_before_it_ends() {
 /// A schema read hands the server the table name as a parameter, so names
 /// carrying a quote, a backslash, a tab, a newline or a CR find their own table over
 /// HTTP and TCP, and a name that is no table reads as an empty schema, not a
-/// server error.
+/// server error. The table's and the column's comments come back as written.
 #[tokio::test]
 async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
     use dfe_clickhouse::dynamic::{DynamicError, fetch_dynamic_schema, fetch_dynamic_schema_tcp};
@@ -2842,6 +2842,8 @@ async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
         ("line\nbreak", r"line\nbreak"),
         ("cr\rhere", r"cr\rhere"),
     ];
+    const TABLE_COMMENT: &str = "the table's `comment`\twith a \\ in it";
+    const COLUMN_COMMENT: &str = "@renamed('from\\to')\n";
 
     require_docker!();
     let _one = ONE_SERVER.acquire().await.unwrap();
@@ -2855,15 +2857,26 @@ async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
     let mut failures = Vec::new();
     for (name, sql_name) in NAMES {
         tcp.execute(&format!(
-            "CREATE OR REPLACE TABLE wire.`{sql_name}` (n UInt32, s String) \
-             ENGINE = MergeTree ORDER BY n"
+            "CREATE OR REPLACE TABLE wire.`{sql_name}` (n UInt32, s String COMMENT {column}) \
+             ENGINE = MergeTree ORDER BY n COMMENT {table}",
+            column = dfe_clickhouse::sql::string(COLUMN_COMMENT),
+            table = dfe_clickhouse::sql::string(TABLE_COMMENT),
         ))
         .await
         .unwrap();
         let over_http = fetch_dynamic_schema(http_client, "wire", name, None).await;
         let over_tcp = fetch_dynamic_schema_tcp(tcp_client, "wire", name, None).await;
         match (over_http, over_tcp) {
-            (Ok(h), Ok(t)) if h.len() == 2 && h.same_columns(&t) => {}
+            (Ok(h), Ok(t)) if h.len() == 2 && h.same_columns(&t) => {
+                for schema in [h, t] {
+                    let of = |column| schema.column(column).map(|c| c.comment.as_str());
+                    if (schema.comment.as_str(), of("n"), of("s"))
+                        != (TABLE_COMMENT, Some(""), Some(COLUMN_COMMENT))
+                    {
+                        failures.push(format!("{name:?}: wrong comments: {schema:?}"));
+                    }
+                }
+            }
             other => failures.push(format!("{name:?}: {other:?}")),
         }
     }

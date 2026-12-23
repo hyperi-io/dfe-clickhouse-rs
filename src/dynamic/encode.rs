@@ -55,6 +55,8 @@ pub struct ColumnDef {
     /// True when the column has a server-side default and may be omitted from
     /// the INSERT column list (e.g. `_uuid`, `_timestamp_load`).
     pub has_default: bool,
+    /// The column's `COMMENT`, empty when it has none.
+    pub comment: String,
 }
 
 impl ColumnDef {
@@ -69,6 +71,7 @@ impl ColumnDef {
             ty: ParsedType::parse(&type_string.into()),
             default_kind: String::new(),
             has_default: false,
+            comment: String::new(),
         }
     }
 
@@ -87,6 +90,13 @@ impl ColumnDef {
         column.default_kind = default_kind;
         column.has_default = has_default;
         column
+    }
+
+    /// The same column carrying `comment`.
+    #[must_use]
+    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+        self.comment = comment.into();
+        self
     }
 }
 
@@ -446,6 +456,7 @@ fn enc_err(col: &str, msg: &str) -> DynamicError {
     DynamicError::EncodingError {
         column: col.to_string(),
         message: msg.to_string(),
+        code: None,
     }
 }
 

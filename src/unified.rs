@@ -641,6 +641,8 @@ mod tests {
             ("name", "String"),
             ("col_type", "String"),
             ("default_kind", "String"),
+            ("comment", "String"),
+            ("table_comment", "String"),
         ];
         write_schema_block(&mut sock, &header).await;
         write_string_payload_block(
@@ -649,6 +651,8 @@ mod tests {
                 ("name", &["id", "tag"]),
                 ("col_type", &["UInt64", "String"]),
                 ("default_kind", &["", "DEFAULT"]),
+                ("comment", &["", "the tag"]),
+                ("table_comment", &["events", "events"]),
             ],
         )
         .await;
@@ -674,6 +678,8 @@ mod tests {
         assert_eq!(schema.len(), 2);
         assert!(schema.column("id").is_some());
         assert_eq!(schema.optional_columns().count(), 1);
+        assert_eq!(schema.comment, "events");
+        assert_eq!(schema.column("tag").expect("served").comment, "the tag");
 
         // The mock is scripted for one query, so a second fetch finds nothing.
         let cached = client

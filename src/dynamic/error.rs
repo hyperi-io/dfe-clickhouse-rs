@@ -31,8 +31,11 @@ pub enum DynamicError {
     EncodingError {
         /// Column the value belonged to; empty for a whole-row failure.
         column: String,
-        /// What the encoder could not do.
+        /// What the encoder could not do, or the server's rejection text.
         message: String,
+        /// The server's exception code. `None` when the encoder refused the
+        /// value, or the rejection carried no code.
+        code: Option<i32>,
     },
     /// Schema mismatch detected -- server rejected the insert. Retriable once
     /// the cached schema is invalidated.
@@ -42,6 +45,9 @@ pub enum DynamicError {
         table: String,
         /// The server's rejection text.
         message: String,
+        /// The server's exception code. `None` when this crate found the
+        /// mismatch, or the rejection carried no code.
+        code: Option<i32>,
     },
     /// Schema fetch from `system.columns` failed. Retriable: a cold cache
     /// after a restart hits this on a transport blip.
@@ -90,6 +96,18 @@ impl DynamicError {
                 | Self::SchemaMismatch { .. }
                 | Self::EmptySchema { .. }
         )
+    }
+
+    /// The server's exception code, or `None` when the server sent none.
+    #[must_use]
+    pub fn server_code(&self) -> Option<i32> {
+        match self {
+            Self::EncodingError { code, .. } | Self::SchemaMismatch { code, .. } => *code,
+            Self::SchemaFetch { source, .. } | Self::Transport { source, .. } => {
+                source.server_code()
+            }
+            Self::UnsupportedType { .. } | Self::EmptySchema { .. } => None,
+        }
     }
 
     /// Whether the schema read or the insert ran past its client-side bound,

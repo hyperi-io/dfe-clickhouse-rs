@@ -59,6 +59,7 @@ use super::schema::{DynamicSchema, DynamicSchemaCache, fetch_dynamic_schema};
 use crate::native::io::ClickHouseBytesWrite;
 #[cfg(feature = "tcp")]
 use crate::native::{ColumnSchema, encode_columns};
+use crate::sql;
 #[cfg(feature = "tcp")]
 use crate::tcp::{TcpClient, TcpInsertSession};
 
@@ -101,17 +102,6 @@ const MAX_OPEN_HTTP_INSERTS: usize = 4;
 /// chunk, or a TCP block if the row cap has not come first. A row cap alone
 /// lets a wide row buffer a gigabyte before the first send.
 const FLUSH_BYTES: usize = 1 << 20;
-
-/// Backtick-quote a SQL identifier using upstream's own escaper, so an
-/// identifier is quoted the same way here and in `clickhouse::Client`.
-///
-/// Upstream's `sql::escape` module is `pub(crate)` as of 0.15.2, so `_priv` is
-/// the only public route to it.
-fn escape_ident(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
-    let _ = clickhouse::_priv::sql_escape_identifier(name, &mut out);
-    out
-}
 
 /// Client-side bounds on one dynamic insert. `None` leaves a step unbounded
 /// here, under whatever bound the client itself carries.
@@ -393,6 +383,7 @@ impl DynamicInsert {
             .ok_or_else(|| DynamicError::EncodingError {
                 column: String::new(),
                 message: "schema not available after fetch".to_string(),
+                code: None,
             })?;
 
         let shape: Vec<bool> = default_shape(row, raw_names, schema).collect();
@@ -413,6 +404,7 @@ impl DynamicInsert {
             return Err(DynamicError::EncodingError {
                 column: String::new(),
                 message: "no columns to insert for this row".to_string(),
+                code: None,
             });
         }
         let json_columns = schema.has_json_columns();
@@ -422,18 +414,18 @@ impl DynamicInsert {
             .filter(|c| c.has_default && insertable(c))
             .zip(&shape)
             .filter(|(_, supplied)| **supplied)
-            .map(|(c, _)| escape_ident(&c.name))
+            .map(|(c, _)| sql::identifier(&c.name))
             .collect();
         let earlier = self.opened.iter().filter(|s| **s == shape).count();
 
         let target = format!(
             "{}.{}",
-            escape_ident(&self.database),
-            escape_ident(&self.table)
+            sql::identifier(&self.database),
+            sql::identifier(&self.table)
         );
         let cols_sql = columns
             .iter()
-            .map(|c| escape_ident(&c.name))
+            .map(|c| sql::identifier(&c.name))
             .collect::<Vec<_>>()
             .join(", ");
 
@@ -484,6 +476,7 @@ impl DynamicInsert {
                     return Err(DynamicError::EncodingError {
                         column: String::new(),
                         message: "no columns to insert for this row".to_string(),
+                        code: None,
                     });
                 }
                 let sql = format!("INSERT INTO {target} ({cols_sql}) FORMAT Native");
@@ -610,6 +603,7 @@ impl DynamicInsert {
             return Err(DynamicError::EncodingError {
                 column: String::new(),
                 message: "insert sink not initialised".to_string(),
+                code: None,
             });
         };
 
@@ -892,6 +886,7 @@ fn check_server_types(
                     "column '{name}' is {server_type} in the table, {} in the cached schema",
                     column.ty.raw
                 ),
+                code: None,
             });
         }
     }
@@ -946,12 +941,7 @@ fn classify_error(full_table: &str, e: impl Into<crate::Error>) -> DynamicError 
             source: Box::new(err),
         };
     }
-    let code = match &err {
-        crate::Error::ServerException { code, .. } => Some(*code),
-        crate::Error::BadResponse(body) => crate::error::bad_response_code(body),
-        _ => None,
-    };
-
+    let code = err.server_code();
     let msg = err.to_string();
     let mismatch = match code {
         Some(code) => SCHEMA_DRIFT_CODES.contains(&code),
@@ -972,11 +962,13 @@ fn classify_error(full_table: &str, e: impl Into<crate::Error>) -> DynamicError 
         DynamicError::SchemaMismatch {
             table: full_table.to_string(),
             message: msg,
+            code,
         }
     } else {
         DynamicError::EncodingError {
             column: String::new(),
             message: msg,
+            code,
         }
     }
 }
@@ -1026,7 +1018,7 @@ mod tests {
     #[test]
     fn a_split_batch_derives_one_token_per_insert() {
         let set =
-            |names: &[&str]| -> Vec<String> { names.iter().map(|n| escape_ident(n)).collect() };
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| sql::identifier(n)).collect() };
         let cases = [
             (set(&[]), 0, "t:[]"),
             (set(&["d"]), 0, "t:[`d`]"),
@@ -1138,7 +1130,7 @@ mod tests {
         assert!(
             matches!(
                 classify_error("db.t", drift),
-                DynamicError::SchemaMismatch { .. }
+                DynamicError::SchemaMismatch { code: Some(47), .. }
             ),
             "code 47 is schema drift"
         );
@@ -1150,7 +1142,10 @@ mod tests {
         );
         assert!(matches!(
             classify_error("db.t", not_drift),
-            DynamicError::EncodingError { .. }
+            DynamicError::EncodingError {
+                code: Some(469),
+                ..
+            }
         ));
 
         // A typed variant carries the code without any text to parse.
@@ -1399,6 +1394,7 @@ mod tests {
         let mismatch = Err(DynamicError::SchemaMismatch {
             table: "db.t".into(),
             message: "drift".into(),
+            code: None,
         });
         assert!(insert.after(mismatch).is_err());
         assert!(
@@ -1422,16 +1418,11 @@ mod tests {
             let mismatch = Err(DynamicError::SchemaMismatch {
                 table: "db.t".into(),
                 message: "drift".into(),
+                code: None,
             });
             assert!(insert.after(mismatch).is_err());
             assert_eq!(cache.get("db.t").is_some(), kept, "{refresh:?}");
         }
-    }
-
-    #[test]
-    fn escape_ident_quotes_and_escapes() {
-        assert_eq!(escape_ident("plain"), "`plain`");
-        assert_eq!(escape_ident("we`ird"), "`we\\`ird`");
     }
 
     /// Every type the encoder writes has to parse as a Native block header,
