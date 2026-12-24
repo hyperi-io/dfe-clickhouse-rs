@@ -8,14 +8,16 @@ ClickHouse's [format benchmark](https://clickhouse.com/blog/clickhouse-input-for
 
 ## What this crate sends
 
+The format each insert path puts on the wire:
+
 | Path | Format | Transport |
 |---|---|---|
-| `UnifiedClient::dynamic_insert` -> HTTP | RowBinaryWithNamesAndTypes, or RowBinaryWithDefaults for a row that supplies no column | HTTP |
+| `UnifiedClient::dynamic_insert` -> HTTP | RowBinaryWithNamesAndTypes | HTTP |
 | `UnifiedClient::dynamic_insert` -> TCP | Native, columnar | native TCP |
 | `TcpClient::insert_native` | Native, columnar | native TCP |
 | `clickhouse::Client::insert::<T>` | RowBinaryWithNamesAndTypes, or RowBinary with validation off | HTTP (upstream, unchanged) |
 
-There is no JSONEachRow path. `DynamicInsert` takes the same `Map<String, Value>` rows a JSON encoder would, and the server parses no row text beyond the documents bound for `JSON` columns. Over native TCP the choice does not exist: the protocol accepts Native format and nothing else.
+There is no JSONEachRow path. `DynamicInsert` takes the same `Map<String, Value>` rows a JSON encoder would, and the server parses no row text beyond the documents bound for `JSON` columns. Over native TCP the choice doesn't exist: the protocol accepts Native format and nothing else.
 
 `DynamicInsert` writes each row as RowBinary for HTTP or into a Native block for TCP, against the column types the schema cache holds.
 
@@ -63,9 +65,9 @@ So an error late in a batch can follow rows the server has committed. Retry the 
 
 Where the client sets `insert_deduplication_token`, each INSERT gets that token plus the defaulted columns its rows supply and a count of the earlier INSERTs with that set. The INSERTs of one batch then do not suppress each other, and a retry of the same rows in the same order, over the same transport, lands once. When a batch's rows carry more than one set of defaulted columns, HTTP and TCP group them into INSERTs differently, so a retry over the other transport can derive different tokens.
 
-A row that supplies no column at all, on a table where every column has a default, goes over HTTP as `RowBinaryWithDefaults` with every column flagged, so no value crosses the wire.
+A row that supplies no column at all, on a table where every column has a default, goes over HTTP as `RowBinaryWithDefaults` with every column flagged, so no value crosses the wire. Over TCP such a row is rejected with `DynamicError::EncodingError`.
 
-## What the encoder does that JSONEachRow does not
+## Where the encoder and JSONEachRow differ
 
 The server parses JSONEachRow against the table's types, so it maps a string to an `Enum8` label itself. Two coercions in `src/dynamic/encode.rs` have no JSONEachRow equivalent. An epoch number is read by its magnitude as seconds, milliseconds, microseconds or nanoseconds, where the server takes it as ticks at the column's precision: `1700000000123` lands in a `DateTime64(6)` as 1970-01-20. And an integer is checked against its column's width, where the server wraps it: 300 lands in a `UInt8` as 44.
 
@@ -95,13 +97,24 @@ cargo run --release --features full --example insert_bench
 
 Per batch, pass 1 / pass 2:
 
-| Path | Rows | Client CPU ms | Server CPU ms | Bytes received | Elapsed ms |
-|---|---|---|---|---|---|
-| HTTP RowBinary, LZ4 | 10k | 46.1 / 51.9 | 93.8 / 92.4 | 641,347 | 138.5 / 144.0 |
-| HTTP RowBinary, uncompressed | 10k | 58.5 / 52.8 | 100.2 / 113.1 | 3,174,140 / 3,175,338 | 166.3 / 165.6 |
-| Native TCP | 10k | 62.7 / 81.0 | 75.8 / 95.0 | 3,191,159 | 104.4 / 125.4 |
-| HTTP RowBinary, LZ4 | 100k | 616.5 / 568.2 | 1,205.5 / 1,061.9 | 6,411,370 | 2,281.2 / 1,626.8 |
-| HTTP RowBinary, uncompressed | 100k | 553.6 / 522.9 | 997.4 / 1,111.3 | 32,592,605 / 32,599,595 | 1,547.6 / 1,644.5 |
-| Native TCP | 100k | 658.6 / 692.0 | 772.1 / 888.7 | 32,111,718 | 798.7 / 920.2 |
+| Path | Rows | Client CPU ms | Server CPU ms |
+|---|---|---|---|
+| HTTP RowBinary, LZ4 | 10k | 46.1 / 51.9 | 93.8 / 92.4 |
+| HTTP RowBinary, uncompressed | 10k | 58.5 / 52.8 | 100.2 / 113.1 |
+| Native TCP | 10k | 62.7 / 81.0 | 75.8 / 95.0 |
+| HTTP RowBinary, LZ4 | 100k | 616.5 / 568.2 | 1,205.5 / 1,061.9 |
+| HTTP RowBinary, uncompressed | 100k | 553.6 / 522.9 | 997.4 / 1,111.3 |
+| Native TCP | 100k | 658.6 / 692.0 | 772.1 / 888.7 |
+
+Bytes and elapsed time for the same batches:
+
+| Path | Rows | Bytes received | Elapsed ms |
+|---|---|---|---|
+| HTTP RowBinary, LZ4 | 10k | 641,347 | 138.5 / 144.0 |
+| HTTP RowBinary, uncompressed | 10k | 3,174,140 / 3,175,338 | 166.3 / 165.6 |
+| Native TCP | 10k | 3,191,159 | 104.4 / 125.4 |
+| HTTP RowBinary, LZ4 | 100k | 6,411,370 | 2,281.2 / 1,626.8 |
+| HTTP RowBinary, uncompressed | 100k | 32,592,605 / 32,599,595 | 1,547.6 / 1,644.5 |
+| Native TCP | 100k | 32,111,718 | 798.7 / 920.2 |
 
 The single runs spread wide on the shared VM: 1,720-3,305 ms elapsed for the LZ4 cell at 100k in pass 1. Treat a gap smaller than that spread as noise.

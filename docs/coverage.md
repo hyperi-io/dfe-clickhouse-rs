@@ -1,6 +1,6 @@
 # Coverage: the floor and the hot-path target
 
-CI does not measure coverage, so nothing enforces these targets. The repo floor is 80% lines. Two modules are marked `HOT PATH` in their module docs and held to 90% instead: `src/native/` (every row this crate reads or writes goes through it) and `src/tcp/pool.rs` (every TCP operation acquires from it).
+CI doesn't measure coverage, so nothing enforces these targets. The repo floor is 80% lines. Two modules are marked `HOT PATH` in their module docs and held to 90% instead: `src/native/` (every row this crate reads or writes goes through it) and `src/tcp/pool.rs` (every TCP operation acquires from it).
 
 A shortfall against either target is recorded on this page, so the marker comments point here rather than each asserting a number that goes stale the next time someone adds a type.
 

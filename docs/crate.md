@@ -5,26 +5,28 @@ Extensions for the official [`clickhouse`](https://crates.io/crates/clickhouse) 
 It depends on the published `clickhouse` release and changes nothing in it, so the HTTP client you use keeps working as it is. What it gives you:
 
 - The native protocol on port 9000, with TLS, a connection pool, endpoint failover and opt-in jittered retry for idempotent calls.
-- Runtime-schema inserts: hand it `serde_json::Map` rows, with no Rust struct written per table. `Tuple`, `Variant` and `Dynamic` columns are rejected by name.
+- Runtime-schema inserts: hand it `serde_json::Map` rows, with no Rust struct written per table. `Tuple`, `Variant`, `Dynamic`, `BFloat16`, `Time` and `Time64` columns are rejected by name.
 - A per-table schema read from `system.columns` and cached, so rows encode straight to RowBinary or Native, never to JSONEachRow text for the server to parse.
 - Explicit per-table batches: each insert targets one table and commits on `end()`, or earlier where its rows supply different sets of defaulted columns. Over TCP the rows go as Native blocks, each sent once it holds 1 MiB or `TcpClient::DEFAULT_INSERT_BLOCK_ROWS` (1,000,000) rows.
 - Insert errors classified as transport, schema drift or bad rows. A transport failure can leave it unknown whether the rows landed, so retry only where a duplicate is harmless or deduplicated.
 - An opt-in unified client (`unified` feature): one `UnifiedClient` that runs the same queries and inserts over HTTP or native TCP, the transport chosen by configuration at runtime.
-- `JSON`, `Variant` and `Dynamic` columns read back as their document text, over native TCP and over HTTP through `UnifiedClient`. A `JSON` value ClickHouse spilled to shared data or `SharedVariant` reads whole by default, and with `with_json_as_string(false)` the query fails naming the column rather than leaving the value out. A `Dynamic` or `Variant` value the decoder cannot print the way the server does (a `SharedVariant` spill, a date or time) fails the query the same way, and the error says to cast the column to String in the query.
+- `JSON`, `Variant` and `Dynamic` columns read back as their document text, over native TCP and over HTTP through `UnifiedClient`. A `JSON` value ClickHouse spilled to shared data or `SharedVariant` reads whole by default, and with `with_json_as_string(false)` the query fails naming the column rather than leaving the value out. A `Dynamic` or `Variant` value the decoder can't print the way the server does (a `SharedVariant` spill, a date or time) fails the query the same way, and the error says to cast the column to String in the query.
 - `ServerException::parse` to read the ClickHouse error code and name out of an HTTP error.
 
 The features:
 
 | Feature | Adds |
 |---|---|
-| `ext` | Extension traits on `clickhouse::Client` and `ServerException` (default) |
+| `ext` | `clickhouse::Client` traits and `ServerException` (default) |
 | `lz4` | LZ4 compression on HTTP, from upstream (default) |
 | `zstd` | Zstd compression on HTTP, from upstream |
 | `tcp` | The native TCP client: pool, retry, packet reader and writer |
-| `tls` | rustls for the TCP client, with native or webpki roots (implies `tcp`) |
+| `tls` | rustls on TCP, native or webpki roots (implies `tcp`) |
 | `dynamic` | Runtime-schema inserts and the schema cache |
 | `unified` | `UnifiedClient` over both transports (implies `tcp`) |
 | `full` | All of the above |
+
+A `TcpClient` starts with a pool of 8 connections. It waits 30 s for a free one and allows 10 s to connect and handshake. A read fails after 300 s without a packet, and nothing is retried until `with_retry` gives it a `RetryPolicy`. `new_tls` trusts the operating system's roots and the webpki bundle.
 
 ## Example
 

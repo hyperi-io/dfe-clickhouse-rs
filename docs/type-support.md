@@ -1,6 +1,6 @@
 # Column type support
 
-What the Native codec reads and writes. Every type listed as supported is read back from a ClickHouse server in `tests/wire_docker.rs`, on both transports, with the server building the values. Three have no row in that matrix: `Time` and `Time64`, which decode as signed seconds and signed ticks at the column's precision, and `Object('json')`. An HTTP read of an `Array` column a few thousand rows long can fail where TCP reads it, a defect tracked in [#48](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/48).
+What the Native codec reads and writes. Every type listed as supported is read back from a ClickHouse server in `tests/wire_docker.rs`, on both transports, with the server building the values. Three have no row in that matrix: `Time` and `Time64`, which decode as signed seconds and signed ticks at the column's precision, and `Object('json')`.
 
 ## Scalars and strings
 
@@ -29,7 +29,7 @@ works until an enclosing type writes its data first, so
 
 `Ring`, `LineString`, `Polygon`, `MultiLineString` and `MultiPolygon` read and insert as the arrays of `Point` they are on the wire.
 
-Reads reject `AggregateFunction`, a named `Tuple` such as `Tuple(a UInt8, b String)`, and the `Interval` types by name. They reject a `Nested` column as well, which the server keeps under `flatten_nested = 0`. Under the default `flatten_nested = 1` it splits a `Nested` column into one `Array` per field, and those read. A runtime-schema insert rejects `Tuple`, `Variant` and `Dynamic`.
+Reads reject `AggregateFunction`, a named `Tuple` such as `Tuple(a UInt8, b String)`, and the `Interval` types by name. They reject a `Nested` column as well, which the server keeps under `flatten_nested = 0`. Under the default `flatten_nested = 1` it splits a `Nested` column into one `Array` per field, and those read. A runtime-schema insert rejects `Tuple`, `Variant`, `Dynamic`, `BFloat16`, `Time` and `Time64`.
 
 ## Semi-structured
 
@@ -66,10 +66,10 @@ Where it would print something the server would not, the read fails with
 `Error::Unsupported` naming the column and pointing at
 `with_json_as_string(true)`, the default, which reads all of these whole:
 
-- Typed paths, as it does not decode their sub-columns.
+- Typed paths, as it doesn't decode their sub-columns.
 - A date or time, which the server infers from a string and prints in its time
   zone.
-- An array of objects, `Array(JSON)` inside a path, as it does not walk its serialisation prefix ([#34](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/34)).
+- An array of objects, `Array(JSON)` inside a path, as it doesn't walk its serialisation prefix ([#34](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/34)).
 - A value at a path and at a path under it in one row (`a` and `a.b`), which
   the server prints as a duplicate key.
 - A key holding a dot, escaped as `%2E` in the path.
@@ -79,7 +79,7 @@ Where it would print something the server would not, the read fails with
 
 ## Sparse columns
 
-A column with defaults past `ratio_of_defaults_for_sparse_serialization` arrives as an offset list plus the non-default values, and the decoder scatters it back to the block's full length. `tests/wire_docker.rs` stores each shape sparse and dense on the pinned server and checks both read the same over TCP.
+A column with defaults past `ratio_of_defaults_for_sparse_serialization` arrives as an offset list plus the non-default values, and the decoder scatters it back to the block's full length. `tests/wire_docker.rs` stores each case sparse and dense on the pinned server and checks both read the same over TCP.
 
 The server stores scalars that way, and each element of a `Tuple` separately. A `Nullable` is sparse only under `nullable_serialization_version = 'allow_sparse'`, and its sparse values carry no null map. `LowCardinality` and `Array` columns never are. A composite marked sparse as a whole is rejected, naming its type.
 
