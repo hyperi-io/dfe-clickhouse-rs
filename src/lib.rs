@@ -21,6 +21,8 @@ mod worker;
 
 pub mod error;
 
+pub mod sql;
+
 #[cfg(feature = "tcp")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tcp")))]
 pub mod tcp;

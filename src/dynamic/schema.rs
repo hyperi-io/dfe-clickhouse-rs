@@ -40,6 +40,8 @@ pub struct DynamicSchema {
     pub table: String,
     /// Columns in declaration (position) order.
     pub columns: Vec<ColumnDef>,
+    /// The table's `COMMENT`, empty when it has none.
+    pub comment: String,
     column_index: HashMap<String, usize>,
 }
 
@@ -55,8 +57,16 @@ impl DynamicSchema {
         Self {
             table: table.into(),
             columns,
+            comment: String::new(),
             column_index,
         }
+    }
+
+    /// The same schema carrying the table's `comment`.
+    #[must_use]
+    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+        self.comment = comment.into();
+        self
     }
 
     /// Look up a column by name.
@@ -102,7 +112,7 @@ impl DynamicSchema {
     /// Whether `other` has the same columns in the same order, each with the
     /// same type and default kind. A caller holding the schema rows were
     /// encoded against compares it with a fresh read to tell a rejection of
-    /// the rows from drift in the table.
+    /// the rows from drift in the table. Comments are not compared.
     #[must_use]
     pub fn same_columns(&self, other: &DynamicSchema) -> bool {
         self.columns.len() == other.columns.len()
@@ -112,20 +122,26 @@ impl DynamicSchema {
     }
 }
 
-/// One row of the `system.columns` projection we query.
+/// One row of the `system.columns` projection we query. Every row repeats the
+/// table's comment.
 #[derive(clickhouse::Row, serde::Deserialize)]
 struct SysColumn {
     name: String,
     col_type: String,
     default_kind: String,
+    comment: String,
+    table_comment: String,
 }
 
 /// The `system.columns` projection a schema is read from, on either transport.
+/// A scalar subquery is Nullable, so `ifNull` keeps `table_comment` a String.
 ///
 /// `{database:String}` and `{table:String}` are server-side parameters: HTTP
 /// sends them as `param_*` request parameters and TCP in the Query packet's
 /// parameters section, so no value is ever part of the SQL text.
-const SYSTEM_COLUMNS_SQL: &str = "SELECT name, type AS col_type, default_kind \
+const SYSTEM_COLUMNS_SQL: &str = "SELECT name, type AS col_type, default_kind, comment, \
+     ifNull((SELECT comment FROM system.tables \
+     WHERE database = {database:String} AND name = {table:String}), '') AS table_comment \
      FROM system.columns \
      WHERE database = {database:String} AND table = {table:String} \
      ORDER BY position";
@@ -136,9 +152,6 @@ const SYSTEM_COLUMNS_SQL: &str = "SELECT name, type AS col_type, default_kind \
 /// time as escaped text, where a backslash starts an escape and a raw tab or
 /// newline ends the value. So the value is escaped for the text reader first,
 /// then quoted for the dump.
-///
-/// Upstream's `sql::escape` module is `pub(crate)` as of 0.15.2, so `_priv` is
-/// the only public route to its quoting.
 #[cfg(feature = "tcp")]
 fn tcp_param(value: &str) -> String {
     let mut text = String::with_capacity(value.len());
@@ -152,26 +165,26 @@ fn tcp_param(value: &str) -> String {
             c => text.push(c),
         }
     }
-    let mut quoted = String::with_capacity(text.len() + 2);
-    let _ = clickhouse::_priv::sql_escape_identifier(&text, &mut quoted);
-    format!("'{}'", &quoted[1..quoted.len() - 1])
+    crate::sql::string(&text)
 }
 
 /// Rows to schema, whichever transport read them; empty means no such table.
-pub(crate) fn schema_from_system_columns(
+fn schema_from_system_columns(
     full_table: String,
-    rows: impl IntoIterator<Item = (String, String, String)>,
+    rows: Vec<SysColumn>,
 ) -> Result<Arc<DynamicSchema>, DynamicError> {
-    let columns: Vec<ColumnDef> = rows
+    let Some(first) = rows.first() else {
+        return Err(DynamicError::EmptySchema { table: full_table });
+    };
+    let comment = first.table_comment.clone();
+    let columns = rows
         .into_iter()
-        .map(|(name, col_type, default_kind)| {
-            ColumnDef::with_default_kind(name, col_type, default_kind)
+        .map(|r| {
+            ColumnDef::with_default_kind(r.name, r.col_type, r.default_kind).with_comment(r.comment)
         })
         .collect();
-    if columns.is_empty() {
-        return Err(DynamicError::EmptySchema { table: full_table });
-    }
-    Ok(Arc::new(DynamicSchema::from_columns(full_table, columns)))
+    let schema = DynamicSchema::from_columns(full_table, columns).with_comment(comment);
+    Ok(Arc::new(schema))
 }
 
 /// Fetch a table's schema from `system.columns` over HTTP, failing with
@@ -203,11 +216,7 @@ pub async fn fetch_dynamic_schema(
     let rows = within(bound, read)
         .await
         .map_err(|source| fetch_failed(&full_table, source))?;
-    schema_from_system_columns(
-        full_table,
-        rows.into_iter()
-            .map(|r| (r.name, r.col_type, r.default_kind)),
-    )
+    schema_from_system_columns(full_table, rows)
 }
 
 /// Fetch a table's schema from `system.columns` over the native protocol,
@@ -237,12 +246,24 @@ pub async fn fetch_dynamic_schema_tcp(
             let names = block.column_as::<String>("name")?;
             let types = block.column_as::<String>("col_type")?;
             let kinds = block.column_as::<String>("default_kind")?;
+            let comments = block.column_as::<String>("comment")?;
+            let table_comments = block.column_as::<String>("table_comment")?;
             rows.extend(
                 names
                     .into_iter()
                     .zip(types)
                     .zip(kinds)
-                    .map(|((name, col_type), kind)| (name, col_type, kind)),
+                    .zip(comments)
+                    .zip(table_comments)
+                    .map(
+                        |((((name, col_type), default_kind), comment), table_comment)| SysColumn {
+                            name,
+                            col_type,
+                            default_kind,
+                            comment,
+                            table_comment,
+                        },
+                    ),
             );
         }
         Ok(rows)
@@ -337,6 +358,23 @@ impl DynamicSchemaCache {
                 None
             }
         })
+    }
+
+    /// Tables whose schema expires within `headroom`, for a caller that reads
+    /// them again before [`Self::get`] misses. One already expired is listed
+    /// until the next [`Self::insert`] drops it.
+    #[must_use]
+    pub fn expiring_within(&self, headroom: Duration) -> Vec<String> {
+        self.inner.read().map_or_else(
+            |_| Vec::new(),
+            |guard| {
+                guard
+                    .iter()
+                    .filter(|(_, e)| e.fetched_at.elapsed().saturating_add(headroom) >= self.ttl)
+                    .map(|(table, _)| table.clone())
+                    .collect()
+            },
+        )
     }
 
     /// Insert or refresh a table's schema. Expired entries are dropped here,
@@ -482,6 +520,30 @@ mod tests {
         assert!(cache.get("db.t").is_some(), "still inside the TTL");
         tokio::time::advance(Duration::from_secs(2)).await;
         assert!(cache.get("db.t").is_none(), "past the TTL");
+    }
+
+    /// Each table is listed from `headroom` before its expiry, and one read
+    /// again is not.
+    #[tokio::test(start_paused = true)]
+    async fn expiring_within_lists_the_tables_close_to_their_ttl() {
+        let headroom = Duration::from_secs(30);
+        let cache = DynamicSchemaCache::new(Duration::from_secs(300));
+        assert_eq!(cache.expiring_within(Duration::MAX), [""; 0]);
+
+        let insert = |t: &str| cache.insert(t, shared(t, vec![col("id", "UInt64", "")]));
+        insert("db.old");
+        tokio::time::advance(Duration::from_secs(269)).await;
+        insert("db.new");
+        assert_eq!(cache.expiring_within(headroom), [""; 0], "31 s left");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(cache.expiring_within(headroom), ["db.old"]);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(cache.expiring_within(headroom), ["db.old"], "expired");
+        assert_eq!(cache.expiring_within(Duration::MAX).len(), 2);
+
+        insert("db.old");
+        assert_eq!(cache.expiring_within(headroom), [""; 0], "read again");
     }
 
     /// An expired entry is gone once anything is written, so a caller seeing
