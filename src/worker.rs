@@ -5,11 +5,15 @@
 //! `crate::tcp::connection_actor`.
 
 use std::future::Future;
+use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
 use tracing::{Instrument, Span, debug, trace};
+
+/// The most a shutdown spends on the commands already queued, so a silent peer cannot hold it open.
+const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// A long-running command-driven background task. Futures must be
 /// `Send`; the runner is spawned on the multi-threaded tokio runtime.
@@ -36,7 +40,8 @@ pub(crate) trait CommandWorker: Send + 'static {
 }
 
 /// Owns a spawned worker task. Drop triggers implicit graceful
-/// shutdown (drain + [`CommandWorker::on_shutdown`] + exit).
+/// shutdown (drain + [`CommandWorker::on_shutdown`] + exit). The drain
+/// handles the commands already queued, unless one in flight was interrupted.
 /// [`WorkerControl::shutdown`] does the same explicitly and waits for
 /// the [`JoinHandle`].
 #[must_use = "dropping triggers shutdown without awaiting the task; \
@@ -189,6 +194,7 @@ async fn run<W: CommandWorker>(
     let name = W::name();
     debug!(target: "clickhouse::worker", worker = name, "started");
 
+    let mut interrupted = false;
     loop {
         let next = tokio::select! {
             biased;
@@ -211,13 +217,27 @@ async fn run<W: CommandWorker>(
             biased;
             _ = &mut shutdown_rx => {
                 debug!(target: "clickhouse::worker", worker = name, "shutdown interrupted a command");
+                interrupted = true;
                 break;
             }
             () = worker.handle(cmd).instrument(caller_span) => {}
         }
     }
 
-    debug!(target: "clickhouse::worker", worker = name, "draining; running on_shutdown");
+    // A late send fails from here on. An interrupted command leaves the worker's
+    // state part-way through, so what queued behind it is not run.
+    rx.close();
+    if !interrupted {
+        let drain = async {
+            while let Some((cmd, caller_span)) = rx.recv().await {
+                worker.handle(cmd).instrument(caller_span).await;
+            }
+        };
+        if tokio::time::timeout(DRAIN_LIMIT, drain).await.is_err() {
+            debug!(target: "clickhouse::worker", worker = name, "drain timed out");
+        }
+    }
+    debug!(target: "clickhouse::worker", worker = name, "running on_shutdown");
     worker.on_shutdown().await;
     debug!(target: "clickhouse::worker", worker = name, "exited");
 }
@@ -413,6 +433,57 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(10), shut.notified())
             .await
             .expect("on_shutdown runs after the interrupted command");
+    }
+
+    // Current-thread runtime: the worker has not run when the shutdown is signalled.
+    #[tokio::test]
+    async fn shutdown_handles_the_commands_already_queued() {
+        let control = spawn(
+            Counter {
+                n: 0,
+                on_shutdown_fired: Arc::new(Notify::new()),
+            },
+            8,
+        );
+        let handle = control.handle();
+        handle.send(CounterCmd::Inc).await.unwrap();
+        handle.send(CounterCmd::Inc).await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        handle.send(CounterCmd::Get(tx)).await.unwrap();
+
+        control.shutdown().await.unwrap();
+
+        assert_eq!(rx.await.expect("a queued command is answered"), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_command_that_never_finishes_does_not_hold_shutdown_open() {
+        struct Stuck(Arc<Notify>);
+        impl CommandWorker for Stuck {
+            type Command = ();
+            fn name() -> &'static str {
+                "stuck-queued"
+            }
+            async fn handle(&mut self, (): ()) {
+                std::future::pending::<()>().await;
+            }
+            fn on_shutdown(&mut self) -> impl Future<Output = ()> + Send + '_ {
+                let fired = Arc::clone(&self.0);
+                async move { fired.notify_one() }
+            }
+        }
+
+        let shut = Arc::new(Notify::new());
+        let control = spawn(Stuck(Arc::clone(&shut)), 1);
+        control.handle().send(()).await.unwrap();
+
+        tokio::time::timeout(DRAIN_LIMIT * 2, control.shutdown())
+            .await
+            .expect("shutdown is bounded by the drain limit")
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(10), shut.notified())
+            .await
+            .expect("on_shutdown runs after the drain");
     }
 
     // Paused time: the sleep below completes only once the worker has run.
