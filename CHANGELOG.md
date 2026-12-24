@@ -3,6 +3,15 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [0.1.13](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.12...v0.1.13) (2026-12-24)
+
+### Bug Fixes
+
+* **deps:** update testcontainers to 0.29 ([8f4dfd8](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/8f4dfd820d484c8cd16cda6cac757051a9369f34))
+* **dynamic:** return comments, server codes and quoting to callers ([27b94df](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/27b94df4798021d0d3d6c48f4c8fb659fdd51df9)), closes [#57](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/57)
+* **http:** read Array and Map columns whole over HTTP ([2218d4c](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/2218d4c040d8585d14003da0094935cea471200e))
+* **tls:** load the trust store off the async runtime ([b456ba5](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/b456ba525019a79be2969b5ad665a17e94bd1031)), closes [#41](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/41)
+
 ## [0.1.12](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.11...v0.1.12) (2026-12-20)
 
 ### Bug Fixes
