@@ -23,7 +23,7 @@ pub enum UnifiedClient {
 Three client types coexist, and that is deliberate:
 
 - `clickhouse::Client` for HTTP-specific work such as `JSONEachRow`, which the
-  native protocol cannot accept.
+  native protocol can't accept.
 - `TcpClient` for direct native access.
 - `UnifiedClient` as the entry point that dispatches at runtime.
 
@@ -73,4 +73,4 @@ A caller that holds a `clickhouse::Client` or a `TcpClient` opens the insert dir
 
 `with_timeouts(InsertTimeouts::new(send, end))` bounds opening the INSERT, each send and the server's final answer, and over HTTP the schema read the insert makes. A step past its bound fails retriable, and `DynamicError::is_timed_out` says so. `with_schema_refresh(SchemaRefresh::AtExpiry)` keeps a cached schema through a mismatch until its TTL, for a caller that refreshes it itself. `schema()` hands back the shared schema the rows were encoded against. Keep that `Arc` before `end()`, which consumes the insert, and compare it with a fresh read (`DynamicSchema::same_columns`) once a rejection comes back.
 
-`shape_for_type` applies the encoder's rules for a `JSON` value, a `Point`, a lone value bound for an `Array`, and zoned or over-precise date-time text to one value bound for a JSONEachRow body, for the column types `needs_shaping` names. It leaves numbers as they are, so a numeric epoch and an integer too wide for its column can store differently in the two formats, as [insert-formats](insert-formats.md#what-the-encoder-does-that-jsoneachrow-does-not) shows.
+`shape_for_type` applies the encoder's rules for a `JSON` value, a `Point`, a lone value bound for an `Array`, and zoned or over-precise date-time text to one value bound for a JSONEachRow body, for the column types `needs_shaping` names. It leaves numbers as they are, so a numeric epoch and an integer too wide for its column can store differently in the two formats, as [insert-formats](insert-formats.md#where-the-encoder-and-jsoneachrow-differ) shows.

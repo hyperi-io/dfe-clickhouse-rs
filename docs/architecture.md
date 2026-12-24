@@ -2,27 +2,6 @@
 
 The cross-layer map. Per-layer reasoning lives in code comments at the point of use, and the sibling pages cover coverage, insert formats, type support and the unified client -- this page is the argument for the whole and the invariants that span more than one module.
 
-## Why a separate crate, not a fork
-
-Three gaps in the official client, each of them met in a deployment rather than theoretical.
-
-1. It speaks HTTP and nothing else. Plenty of ClickHouse deployments expose port
-   9000 and no HTTP interface at all, so those are unreachable.
-2. Its Native reader rejects `JSON`, `Variant` and `Dynamic` by type name, and its RowBinary reader has no route for `Dynamic`.
-3. Its inserts take typed Rust values: a derived row struct, or a Native block built column by column. A loader taking arbitrary JSON rows off a topic has the values but not their column types.
-
-Closing them in a fork means carrying a merge against an actively developed client forever.
-
-The crate depends on the published `clickhouse` release and adds layers beside it. Nothing is patched, no upstream source is copied in, and there is no `git =`, `path =` or `[patch.crates-io]` anywhere.
-
-That choice is what keeps the code able to travel back. Same edition, same MSRV, same `rustfmt.toml`, and upstream's lints plus stricter ones, so `ClickHouse/clickhouse-rs` can cherry-pick a file from here without a reformat. The same goal puts design rationale in comments at the point of use rather than in this directory, so a cherry-picked file takes its reasoning with it.
-
-## The layers
-
-Every layer but the codec is a Cargo feature. `ext` adds no dependency beyond upstream's, and the native transport is a deliberate opt-in rather than something every consumer pays for.
-
-Two entry points reach ClickHouse through two transports, and the TCP transport reads and writes through the Native codec.
-
 ```mermaid
 flowchart LR
     accTitle: L3 Components -- dfe-clickhouse
@@ -55,17 +34,50 @@ flowchart LR
 
 *Figure 1. L3 Components -- dfe-clickhouse. clickhouse::Client and ClickHouse server are external.* Up: top of dfe-clickhouse-rs. Down: [L4 Detail -- Reads over both transports](unified-client.md), [L4 Detail -- Dynamic insert formats](insert-formats.md).
 
-The codec serves more than the TCP transport. `UnifiedClient` decodes an HTTP answer with it, and the dynamic insert builds its TCP blocks with it. The `ext` traits add methods to `clickhouse::Client`, and `tls` gives the TCP transport its rustls trust.
+Two entry points reach ClickHouse through two transports, and the TCP transport reads and writes through the Native codec. The codec serves more than the TCP transport. `UnifiedClient` decodes an HTTP answer with it, and the dynamic insert builds its TCP blocks with it. The `ext` traits add methods to `clickhouse::Client`, and `tls` gives the TCP transport its rustls trust.
 
-| Feature | Module | Owns |
+## Components
+
+Where each box in Figure 1 lives, and the feature that builds it:
+
+| Component | Where | Feature |
 |---|---|---|
-| `ext` (default) | `src/ext.rs` | `ping`, `kill_query`, `with_query_id`, `with_session_id`, `with_role`, and `ServerException::parse` for a typed error with the server's error code |
-| `lz4` (default) | -- | forwards upstream's block compression for HTTP. TCP negotiates `None` |
-| `tcp` | `src/tcp/`, `src/worker.rs` | connect, handshake, connection actor, pool, retry, protocol, query, reader, writer |
-| `tls` | `src/tls.rs` | rustls trust for the TCP transport |
-| `dynamic` | `src/dynamic/` | the `system.columns` schema cache, the per-type encoder, `DynamicInsert` |
-| `unified` | `src/unified.rs` | `UnifiedClient`, `Columns`, `Transport` |
-| -- | `src/native/` | the Native wire codec, compiled unconditionally |
+| `UnifiedClient` | `src/unified.rs` | `unified` |
+| Dynamic insert | `src/dynamic/` | `dynamic` |
+| TCP transport | `src/tcp/` | `tcp` |
+| `clickhouse::Client` | the upstream crate | -- |
+| Native codec | `src/native/` | always built |
+| ClickHouse server | external | -- |
+
+## Why a separate crate, not a fork
+
+Three gaps in the official client, each of them met in a deployment rather than theoretical.
+
+1. It speaks HTTP and nothing else. Plenty of ClickHouse deployments expose port
+   9000 and no HTTP interface at all, so those are unreachable.
+2. Its Native reader rejects `JSON`, `Variant` and `Dynamic` by type name, and its RowBinary reader has no route for `Dynamic`.
+3. Its inserts take typed Rust values: a derived row struct, or a Native block built column by column. A loader taking arbitrary JSON rows off a topic has the values but not their column types.
+
+Closing them in a fork means carrying a merge against an actively developed client forever.
+
+The crate depends on the published `clickhouse` release and adds layers beside it. Nothing is patched, no upstream source is copied in, and there is no `git =`, `path =` or `[patch.crates-io]` anywhere.
+
+That choice is what keeps the code able to travel back. Same edition, same MSRV, same `rustfmt.toml`, and upstream's lints plus stricter ones, so `ClickHouse/clickhouse-rs` can cherry-pick a file from here without a reformat. The same goal puts design rationale in comments at the point of use rather than in this directory, so a cherry-picked file takes its reasoning with it.
+
+## The layers
+
+Every layer but the codec is a Cargo feature. `ext` adds no dependency beyond upstream's, and the native transport is a deliberate opt-in rather than something every consumer pays for.
+
+Each feature, its module and what it owns:
+
+- `ext` (default), `src/ext.rs`: `ping`, `kill_query`, `with_query_id`, `with_session_id`, `with_role`, and `ServerException::parse` for a typed error with the server's error code.
+- `lz4` (default), no module: forwards upstream's block compression for HTTP. TCP negotiates `None`.
+- `zstd`, no module: forwards upstream's zstd compression for HTTP.
+- `tcp`, `src/tcp/` and `src/worker.rs`: connect, handshake, connection actor, pool, retry, protocol, query, reader, writer.
+- `tls`, `src/tls.rs`: rustls trust for the TCP transport.
+- `dynamic`, `src/dynamic/`: the `system.columns` schema cache, the per-type encoder, `DynamicInsert`.
+- `unified`, `src/unified.rs`: `UnifiedClient`, `Columns`, `Transport`.
+- The Native wire codec in `src/native/` has no feature and is compiled unconditionally.
 
 Adding to the default set later is non-breaking. Removing from it is not.
 
@@ -76,7 +88,7 @@ together rather than being two clients in one package.
 
 A read over TCP decodes Native blocks, the one format the native protocol offers. A read over HTTP sends `client_protocol_version`, so the server writes the revision of the Native format the TCP handshake negotiates, then decodes the answer with THIS crate's codec rather than upstream's reader. So a `JSON` column reads identically over either transport, and `Variant` and `Dynamic` take the same route -- one document of text per row.
 
-Inserts are binary on both sides for the same reason: RowBinaryWithNamesAndTypes over HTTP, Native columnar over TCP, sharing the encoder. There is no JSONEachRow path anywhere, and over native TCP the choice does not exist, because the protocol accepts Native and nothing else. Encoding client-side does conversions the server's JSONEachRow parser does not, which [insert-formats](insert-formats.md#what-the-encoder-does-that-jsoneachrow-does-not) lists.
+Inserts are binary on both sides for the same reason: RowBinaryWithNamesAndTypes over HTTP, Native columnar over TCP, sharing the encoder. There is no JSONEachRow path anywhere, and over native TCP the choice doesn't exist, because the protocol accepts Native and nothing else. Encoding client-side does conversions the server's JSONEachRow parser doesn't, which [insert-formats](insert-formats.md#where-the-encoder-and-jsoneachrow-differ) lists.
 
 `src/native/` and `src/tcp/pool.rs` are marked HOT PATH in their module docs and held to a higher coverage target than the rest, because every row this crate reads or writes goes through the first and every TCP operation acquires from the second.
 
@@ -91,11 +103,9 @@ It dispatches the common subset. HTTP-only methods stay reachable through `as_ht
 
 Three test tiers test different things, and two of them run in CI.
 
-| Tier | Needs | In CI | Shows |
-|---|---|---|---|
-| unit tests, `tests/smoke.rs`, `tests/tcp_public_surface.rs` | nothing -- they construct and configure offline | yes | branches, the public surface, and that the public types are `Send` and `Sync` |
-| `tests/wire_docker.rs` | a container runtime, one pinned server per test | yes -- it fails under `$CI` without one and skips with a message elsewhere | the type matrix against a ClickHouse server, which builds every value, so a failure is this crate's decoder |
-| `tests/json_tcp_live.rs`, `tests/tcp_params_live.rs`, `tests/unified_live.rs` | a ClickHouse cluster, configured through `CLICKHOUSE_DFE_ENV_FILE` | no -- every one is `#[ignore]` | cluster behaviour: `ON CLUSTER` DDL, Distributed reads, replica sync, transport parity |
+- The unit tests, `tests/smoke.rs` and `tests/tcp_public_surface.rs` need nothing, because they construct and configure offline. CI runs them. They show the branches, the public surface, and that the public types are `Send` and `Sync`.
+- `tests/wire_docker.rs` needs a container runtime and starts one pinned server per test. CI runs it. It fails under `$CI` without a runtime and skips with a message elsewhere. It shows the type matrix against a ClickHouse server, which builds every value, so a failure is this crate's decoder.
+- `tests/json_tcp_live.rs`, `tests/tcp_params_live.rs` and `tests/unified_live.rs` need a ClickHouse cluster, configured through `CLICKHOUSE_DFE_ENV_FILE`. CI doesn't run them, because every one is `#[ignore]`. They show cluster behaviour: `ON CLUSTER` DDL, Distributed reads, replica sync and transport parity.
 
 The tiers are not interchangeable. A unit test can run a decoder with fixtures that share its misreading of the spec, and it takes a server writing the bytes to catch that ([coverage](coverage.md#what-the-numbers-do-not-tell-you)).
 
@@ -109,7 +119,7 @@ Six invariants span more than one module:
    server.
 3. No `unsafe`. `unsafe_code = "deny"`, and `unwrap_used` and `expect_used`
    are deny for the crate. The test files allow them at file scope because
-   helpers sit outside `#[test]`, where clippy's in-test exemption does not
+   helpers sit outside `#[test]`, where clippy's in-test exemption doesn't
    reach.
 4. Nothing trusts a length off the wire. Wire-declared allocations are
    bounded in both the codec and the transport.
