@@ -239,11 +239,11 @@ impl ConnectionHandle {
         }
     }
 
-    /// True until the connection is poisoned, which the pool consults on
-    /// `recycle`. Poisoning is one-way: a poisoned handle never recovers.
+    /// True until the connection is poisoned or closed through any clone,
+    /// which the pool consults on `recycle`. Neither is ever undone.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        !self.poisoned.load(Ordering::Acquire)
+        !self.poisoned.load(Ordering::Acquire) && !self.inner.is_closed()
     }
 
     /// Mark the connection as broken. Idempotent and lock-free.
@@ -261,7 +261,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if the actor has exited or dropped the reply
+    /// [`Error::Transient`] if the connection closed before the ping was
+    /// sent, [`Error::Custom`] if the actor has exited or dropped the reply
     /// channel; any writer or reader error otherwise. An I/O failure
     /// poisons the connection.
     pub async fn ping(&self) -> Result<()> {
@@ -285,7 +286,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if the actor has exited or dropped the reply
+    /// [`Error::Transient`] if the connection closed before the query was
+    /// sent, [`Error::Custom`] if the actor has exited or dropped the reply
     /// channel, [`Error::ServerException`] if the server returned one in
     /// place of EndOfStream, or a writer / reader / drain-timeout error.
     pub async fn execute_query(
@@ -320,7 +322,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if the actor is already in an INSERT or has
+    /// [`Error::Transient`] if the connection closed before the INSERT was
+    /// sent, [`Error::Custom`] if the actor is already in an INSERT or has
     /// exited, [`Error::ServerException`] if the server rejected the
     /// INSERT before its schema block, or a writer / reader error.
     pub async fn begin_insert(
@@ -361,8 +364,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if no INSERT is active or the actor has exited,
-    /// [`Error::ServerException`] from full-duplex detection of an
+    /// [`Error::Custom`] if no INSERT is active, the connection closed or the
+    /// actor has exited, [`Error::ServerException`] from full-duplex detection of an
     /// earlier block's rejection, or an I/O error.
     pub async fn send_insert_block(
         &self,
@@ -461,8 +464,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if no INSERT is active or the actor has exited,
-    /// [`Error::ServerException`] if the server rejected the INSERT on
+    /// [`Error::Custom`] if no INSERT is active, the connection closed or the
+    /// actor has exited, [`Error::ServerException`] if the server rejected the INSERT on
     /// commit, or an I/O or drain-timeout error.
     pub async fn finish_insert(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
@@ -528,7 +531,7 @@ pub struct ActorConfig {
 /// Background task that owns the writer half and the receive end of
 /// the reader -> actor channel. Implements the crate's `CommandWorker`
 /// trait, whose generic runner handles the lifecycle plumbing (command
-/// loop, drain on shutdown, panic surfacing).
+/// loop, refusal on shutdown, panic surfacing).
 pub struct ConnectionActor {
     writer: BufWriter<WriteHalf<MaybeTlsStream>>,
     pkt_rx: mpsc::Receiver<ReaderMessage>,
@@ -1186,6 +1189,10 @@ impl CommandWorker for ConnectionActor {
         "clickhouse.tcp-connection"
     }
 
+    fn refuse(cmd: Self::Command) {
+        refuse_unsent(cmd, "tcp: connection is closed; command not sent");
+    }
+
     async fn handle(&mut self, cmd: Self::Command) {
         // A command queued behind the one that poisoned the stream must not reach it.
         // An open INSERT still drains first, so a rejection buffered ahead of a close surfaces.
@@ -1194,7 +1201,7 @@ impl CommandWorker for ConnectionActor {
             ConnectionCmd::SendInsertBlock { .. } | ConnectionCmd::FinishInsert { .. }
         );
         if self.poisoned.load(Ordering::Acquire) && !continues_insert {
-            reject_poisoned(cmd);
+            refuse_unsent(cmd, "tcp: connection is poisoned; command not sent");
             return;
         }
 
@@ -1374,15 +1381,19 @@ where
 }
 
 /// Answer a command without touching the socket. [`Error::Transient`] because
-/// a fresh connection may succeed where this one cannot.
-fn reject_poisoned(cmd: ConnectionCmd) {
-    let refusal = || Error::Transient("tcp: connection is poisoned; command not sent".into());
+/// a fresh connection may succeed where this one cannot, except inside an
+/// INSERT: the server may have stored its earlier blocks, so a resend could
+/// store them twice.
+fn refuse_unsent(cmd: ConnectionCmd, why: &'static str) {
+    let refusal = || Error::Transient(why.into());
     match cmd {
-        ConnectionCmd::Ping { reply }
-        | ConnectionCmd::ExecuteQuery { reply, .. }
-        | ConnectionCmd::SendInsertBlock { reply, .. }
-        | ConnectionCmd::FinishInsert { reply } => {
+        ConnectionCmd::Ping { reply } | ConnectionCmd::ExecuteQuery { reply, .. } => {
             let _ = reply.send(Err(refusal()));
+        }
+        ConnectionCmd::SendInsertBlock { reply, .. } | ConnectionCmd::FinishInsert { reply } => {
+            let _ = reply.send(Err(Error::Custom(format!(
+                "{why}; the INSERT was cut off and earlier blocks may be stored"
+            ))));
         }
         ConnectionCmd::BeginInsert { reply, .. } => {
             let _ = reply.send(Err(refusal()));
@@ -1583,6 +1594,86 @@ mod tests {
 
         // The control is already taken, so a second close is a no-op.
         second.close().await.expect("second close should be Ok");
+    }
+
+    #[tokio::test]
+    async fn closing_answers_a_queued_command_as_not_sent() {
+        use tokio::io::AsyncReadExt;
+        let (handle, mut server) = paired().await;
+        let running = handle.clone();
+        let query = tokio::spawn(async move {
+            running
+                .execute_query("q".into(), "SELECT 1".into(), Vec::new(), Vec::new())
+                .await
+        });
+        let mut buf = [0u8; 4096];
+        assert!(server.read(&mut buf).await.expect("the Query packet") > 0);
+        let queued = handle.clone();
+        let ping = tokio::spawn(async move { queued.ping().await });
+        tokio::task::yield_now().await;
+        let kept = handle.clone();
+
+        handle.close().await.expect("close should succeed");
+
+        let refused = ping.await.unwrap().expect_err("the ping never ran");
+        assert!(matches!(refused, Error::Transient(_)), "{refused:?}");
+        let interrupted = query.await.unwrap().expect_err("the query was cut off");
+        assert!(
+            !interrupted.is_retriable(),
+            "the server may have run it: {interrupted:?}"
+        );
+        assert!(!kept.is_alive(), "a closed connection must not be reused");
+    }
+
+    #[test]
+    fn only_a_command_that_starts_work_is_refused_as_retriable() {
+        let refused = |build: fn(oneshot::Sender<Result<()>>) -> ConnectionCmd| {
+            let (reply, mut rx) = oneshot::channel();
+            refuse_unsent(build(reply), "tcp: connection is closed; command not sent");
+            rx.try_recv().expect("answered").expect_err("refused")
+        };
+        let ping = refused(|reply| ConnectionCmd::Ping { reply });
+        let query = refused(|reply| ConnectionCmd::ExecuteQuery {
+            query_id: String::new(),
+            query: String::new(),
+            extra_settings: Vec::new(),
+            params: Vec::new(),
+            reply,
+        });
+        let block = refused(|reply| ConnectionCmd::SendInsertBlock {
+            column_bytes: Vec::new(),
+            num_columns: 1,
+            num_rows: 1,
+            reply,
+        });
+        let finish = refused(|reply| ConnectionCmd::FinishInsert { reply });
+        let stream = refused(|issued| ConnectionCmd::ExecuteStream {
+            query_id: String::new(),
+            query: String::new(),
+            extra_settings: Vec::new(),
+            params: Vec::new(),
+            issued,
+            results: mpsc::channel(1).0,
+        });
+        let (reply, mut rx) = oneshot::channel();
+        refuse_unsent(
+            ConnectionCmd::BeginInsert {
+                query_id: String::new(),
+                query: String::new(),
+                extra_settings: Vec::new(),
+                params: Vec::new(),
+                reply,
+            },
+            "tcp: connection is closed; command not sent",
+        );
+        let begin = rx.try_recv().expect("answered").expect_err("refused");
+
+        assert!(stream.is_retriable(), "{stream:?}");
+        assert!(begin.is_retriable(), "{begin:?}");
+        assert!(ping.is_retriable(), "{ping:?}");
+        assert!(query.is_retriable(), "{query:?}");
+        assert!(!block.is_retriable(), "{block:?}");
+        assert!(!finish.is_retriable(), "{finish:?}");
     }
 
     /// A server that ignores Cancel must not hold the actor, and thereby
