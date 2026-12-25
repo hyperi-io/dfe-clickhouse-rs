@@ -261,7 +261,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if the actor has exited or dropped the reply
+    /// [`Error::Transient`] if the connection closed before the ping was
+    /// sent, [`Error::Custom`] if the actor has exited or dropped the reply
     /// channel; any writer or reader error otherwise. An I/O failure
     /// poisons the connection.
     pub async fn ping(&self) -> Result<()> {
@@ -285,7 +286,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if the actor has exited or dropped the reply
+    /// [`Error::Transient`] if the connection closed before the query was
+    /// sent, [`Error::Custom`] if the actor has exited or dropped the reply
     /// channel, [`Error::ServerException`] if the server returned one in
     /// place of EndOfStream, or a writer / reader / drain-timeout error.
     pub async fn execute_query(
@@ -320,7 +322,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if the actor is already in an INSERT or has
+    /// [`Error::Transient`] if the connection closed before the INSERT was
+    /// sent, [`Error::Custom`] if the actor is already in an INSERT or has
     /// exited, [`Error::ServerException`] if the server rejected the
     /// INSERT before its schema block, or a writer / reader error.
     pub async fn begin_insert(
@@ -361,8 +364,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if no INSERT is active or the actor has exited,
-    /// [`Error::ServerException`] from full-duplex detection of an
+    /// [`Error::Custom`] if no INSERT is active, the connection closed or the
+    /// actor has exited, [`Error::ServerException`] from full-duplex detection of an
     /// earlier block's rejection, or an I/O error.
     pub async fn send_insert_block(
         &self,
@@ -461,8 +464,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if no INSERT is active or the actor has exited,
-    /// [`Error::ServerException`] if the server rejected the INSERT on
+    /// [`Error::Custom`] if no INSERT is active, the connection closed or the
+    /// actor has exited, [`Error::ServerException`] if the server rejected the INSERT on
     /// commit, or an I/O or drain-timeout error.
     pub async fn finish_insert(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
@@ -528,7 +531,7 @@ pub struct ActorConfig {
 /// Background task that owns the writer half and the receive end of
 /// the reader -> actor channel. Implements the crate's `CommandWorker`
 /// trait, whose generic runner handles the lifecycle plumbing (command
-/// loop, drain on shutdown, panic surfacing).
+/// loop, refusal on shutdown, panic surfacing).
 pub struct ConnectionActor {
     writer: BufWriter<WriteHalf<MaybeTlsStream>>,
     pkt_rx: mpsc::Receiver<ReaderMessage>,
@@ -1378,15 +1381,19 @@ where
 }
 
 /// Answer a command without touching the socket. [`Error::Transient`] because
-/// a fresh connection may succeed where this one cannot.
+/// a fresh connection may succeed where this one cannot, except inside an
+/// INSERT: the server may have stored its earlier blocks, so a resend could
+/// store them twice.
 fn refuse_unsent(cmd: ConnectionCmd, why: &'static str) {
     let refusal = || Error::Transient(why.into());
     match cmd {
-        ConnectionCmd::Ping { reply }
-        | ConnectionCmd::ExecuteQuery { reply, .. }
-        | ConnectionCmd::SendInsertBlock { reply, .. }
-        | ConnectionCmd::FinishInsert { reply } => {
+        ConnectionCmd::Ping { reply } | ConnectionCmd::ExecuteQuery { reply, .. } => {
             let _ = reply.send(Err(refusal()));
+        }
+        ConnectionCmd::SendInsertBlock { reply, .. } | ConnectionCmd::FinishInsert { reply } => {
+            let _ = reply.send(Err(Error::Custom(format!(
+                "{why}; the INSERT was cut off and earlier blocks may be stored"
+            ))));
         }
         ConnectionCmd::BeginInsert { reply, .. } => {
             let _ = reply.send(Err(refusal()));
@@ -1613,6 +1620,35 @@ mod tests {
             .await
             .unwrap()
             .expect_err("the interrupted query reports no success");
+    }
+
+    #[test]
+    fn only_a_command_that_starts_work_is_refused_as_retriable() {
+        let refused = |build: fn(oneshot::Sender<Result<()>>) -> ConnectionCmd| {
+            let (reply, mut rx) = oneshot::channel();
+            refuse_unsent(build(reply), "tcp: connection is closed; command not sent");
+            rx.try_recv().expect("answered").expect_err("refused")
+        };
+        let ping = refused(|reply| ConnectionCmd::Ping { reply });
+        let query = refused(|reply| ConnectionCmd::ExecuteQuery {
+            query_id: String::new(),
+            query: String::new(),
+            extra_settings: Vec::new(),
+            params: Vec::new(),
+            reply,
+        });
+        let block = refused(|reply| ConnectionCmd::SendInsertBlock {
+            column_bytes: Vec::new(),
+            num_columns: 1,
+            num_rows: 1,
+            reply,
+        });
+        let finish = refused(|reply| ConnectionCmd::FinishInsert { reply });
+
+        assert!(ping.is_retriable(), "{ping:?}");
+        assert!(query.is_retriable(), "{query:?}");
+        assert!(!block.is_retriable(), "{block:?}");
+        assert!(!finish.is_retriable(), "{finish:?}");
     }
 
     /// A server that ignores Cancel must not hold the actor, and thereby

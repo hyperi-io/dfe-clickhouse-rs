@@ -212,21 +212,31 @@ async fn run<W: CommandWorker>(
         // Shutdown interrupts a command in flight: one waiting on a
         // silent peer with no deadline would otherwise outlive the
         // pool that recycled it, socket and all.
+        let mut unstarted = Some(cmd);
+        let handled = async {
+            if let Some(cmd) = unstarted.take() {
+                worker.handle(cmd).await;
+            }
+        };
         tokio::select! {
             biased;
             _ = &mut shutdown_rx => {
                 debug!(target: "clickhouse::worker", worker = name, "shutdown interrupted a command");
+                if let Some(cmd) = unstarted {
+                    W::refuse(cmd);
+                }
                 break;
             }
-            () = worker.handle(cmd).instrument(caller_span) => {}
+            () = handled.instrument(caller_span) => {}
         }
     }
 
     // A late send fails from here on. What is queued is refused, not run: a
     // query or INSERT cut off by the shutdown could commit behind a caller
-    // that sends it again.
+    // that sends it again. `recv` would wait for a sender that holds a slot
+    // and is never polled again, so `try_recv`.
     rx.close();
-    while let Some((cmd, _)) = rx.recv().await {
+    while let Ok((cmd, _)) = rx.try_recv() {
         W::refuse(cmd);
     }
     debug!(target: "clickhouse::worker", worker = name, "running on_shutdown");
@@ -454,6 +464,32 @@ mod tests {
         control.shutdown().await.unwrap();
 
         assert_eq!(rx.await.expect("a queued command is answered"), REFUSED);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_does_not_wait_for_a_sender_holding_a_slot() {
+        let control = spawn(
+            Counter {
+                n: 0,
+                on_shutdown_fired: Arc::new(Notify::new()),
+            },
+            1,
+        );
+        let handle = control.handle();
+        handle.send(CounterCmd::Inc).await.unwrap();
+        let mut waiting = std::pin::pin!(handle.send(CounterCmd::Inc));
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending(), "the queue is full");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The worker takes the first command, which hands its slot to `waiting`.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+
+        tokio::time::timeout(Duration::from_secs(1), control.shutdown())
+            .await
+            .expect("shutdown returns while a sender holds a slot")
+            .unwrap();
     }
 
     // Paused time: the sleep below completes only once the worker has run.
