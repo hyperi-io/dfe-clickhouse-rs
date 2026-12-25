@@ -8,7 +8,7 @@ yanked = "warn"
 unsound = "all"
 # hyperi-ci passes this list to cargo-audit and osv-scanner as well.
 ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no release has a fix. It sits in the generated lock as an optional dependency that no feature this crate enables turns on: `cargo tree -i chrono --all-features` on the host target prints nothing. Drop when the lock stops listing it." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no release has a fix. It sits in `Cargo.lock` as an optional dependency that no feature this crate enables turns on: `cargo tree -i chrono --all-features` on the host target prints nothing. Drop when the lock stops listing it." },
 ]
 
 [licenses]
