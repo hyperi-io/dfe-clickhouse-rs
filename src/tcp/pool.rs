@@ -14,8 +14,8 @@
 //!
 //! # Recycle semantics
 //!
-//! [`ConnectionHandle::is_alive`] checks the poisoned flag only; it does
-//! not probe the socket. The actor's reader sub-task poisons on any I/O
+//! [`ConnectionHandle::is_alive`] checks the poisoned flag and whether a
+//! clone closed the connection; it does not probe the socket. The actor's reader sub-task poisons on any I/O
 //! failure and the writer arms poison on any send failure, so a torn
 //! connection is flagged before its channel ever closes.
 //!
@@ -355,7 +355,7 @@ fn recycle_refusal(
     if max_lifetime.is_some_and(|max| created_elapsed >= max) {
         return Some("connection exceeded max_lifetime");
     }
-    (!is_alive).then_some("connection poisoned")
+    (!is_alive).then_some("connection closed or poisoned")
 }
 
 /// Shut the actor behind a refused handle down and wait for it, so the
@@ -728,7 +728,7 @@ mod tests {
         let ms = Duration::from_millis;
         let cases: [(Option<Duration>, Duration, bool, Option<&str>); 6] = [
             (None, ms(10_000), true, None),
-            (None, ms(0), false, Some("connection poisoned")),
+            (None, ms(0), false, Some("connection closed or poisoned")),
             (Some(ms(10)), ms(9), true, None),
             (
                 Some(ms(10)),
@@ -742,7 +742,12 @@ mod tests {
                 false,
                 Some("connection exceeded max_lifetime"),
             ),
-            (Some(ms(10)), ms(9), false, Some("connection poisoned")),
+            (
+                Some(ms(10)),
+                ms(9),
+                false,
+                Some("connection closed or poisoned"),
+            ),
         ];
         for (max, elapsed, alive, want) in cases {
             assert_eq!(

@@ -137,6 +137,11 @@ impl<C> Drop for WorkerControl<C> {
 }
 
 impl<C: Send + 'static> WorkerHandle<C> {
+    /// True once the worker stops taking commands.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
     /// Send one command. Current [`Span`] propagated.
     ///
     /// # Errors

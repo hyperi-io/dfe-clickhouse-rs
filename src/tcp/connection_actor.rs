@@ -239,11 +239,11 @@ impl ConnectionHandle {
         }
     }
 
-    /// True until the connection is poisoned, which the pool consults on
-    /// `recycle`. Poisoning is one-way: a poisoned handle never recovers.
+    /// True until the connection is poisoned or closed through any clone,
+    /// which the pool consults on `recycle`. Neither is ever undone.
     #[must_use]
     pub fn is_alive(&self) -> bool {
-        !self.poisoned.load(Ordering::Acquire)
+        !self.poisoned.load(Ordering::Acquire) && !self.inner.is_closed()
     }
 
     /// Mark the connection as broken. Idempotent and lock-free.
@@ -1611,15 +1611,18 @@ mod tests {
         let queued = handle.clone();
         let ping = tokio::spawn(async move { queued.ping().await });
         tokio::task::yield_now().await;
+        let kept = handle.clone();
 
         handle.close().await.expect("close should succeed");
 
         let refused = ping.await.unwrap().expect_err("the ping never ran");
         assert!(matches!(refused, Error::Transient(_)), "{refused:?}");
-        query
-            .await
-            .unwrap()
-            .expect_err("the interrupted query reports no success");
+        let interrupted = query.await.unwrap().expect_err("the query was cut off");
+        assert!(
+            !interrupted.is_retriable(),
+            "the server may have run it: {interrupted:?}"
+        );
+        assert!(!kept.is_alive(), "a closed connection must not be reused");
     }
 
     #[test]
@@ -1644,7 +1647,29 @@ mod tests {
             reply,
         });
         let finish = refused(|reply| ConnectionCmd::FinishInsert { reply });
+        let stream = refused(|issued| ConnectionCmd::ExecuteStream {
+            query_id: String::new(),
+            query: String::new(),
+            extra_settings: Vec::new(),
+            params: Vec::new(),
+            issued,
+            results: mpsc::channel(1).0,
+        });
+        let (reply, mut rx) = oneshot::channel();
+        refuse_unsent(
+            ConnectionCmd::BeginInsert {
+                query_id: String::new(),
+                query: String::new(),
+                extra_settings: Vec::new(),
+                params: Vec::new(),
+                reply,
+            },
+            "tcp: connection is closed; command not sent",
+        );
+        let begin = rx.try_recv().expect("answered").expect_err("refused");
 
+        assert!(stream.is_retriable(), "{stream:?}");
+        assert!(begin.is_retriable(), "{begin:?}");
         assert!(ping.is_retriable(), "{ping:?}");
         assert!(query.is_retriable(), "{query:?}");
         assert!(!block.is_retriable(), "{block:?}");
