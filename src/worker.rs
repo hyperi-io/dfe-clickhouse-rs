@@ -28,6 +28,10 @@ pub(crate) trait CommandWorker: Send + 'static {
     /// the worker.
     fn handle(&mut self, cmd: Self::Command) -> impl Future<Output = ()> + Send + '_;
 
+    /// Whether nobody waits for this command's reply any more. The
+    /// shutdown drain stops at the first one.
+    fn is_abandoned(cmd: &Self::Command) -> bool;
+
     /// Final-cleanup hook before the task exits. Not called on
     /// panic.
     fn on_shutdown(&mut self) -> impl Future<Output = ()> + Send + '_ {
@@ -41,7 +45,8 @@ pub(crate) trait CommandWorker: Send + 'static {
 
 /// Owns a spawned worker task. Drop triggers implicit graceful
 /// shutdown (drain + [`CommandWorker::on_shutdown`] + exit). The drain
-/// handles the commands already queued, unless one in flight was interrupted.
+/// handles the commands already queued, up to the first abandoned one, unless
+/// one in flight was interrupted.
 /// [`WorkerControl::shutdown`] does the same explicitly and waits for
 /// the [`JoinHandle`].
 #[must_use = "dropping triggers shutdown without awaiting the task; \
@@ -230,6 +235,11 @@ async fn run<W: CommandWorker>(
     if !interrupted {
         let drain = async {
             while let Some((cmd, caller_span)) = rx.recv().await {
+                // Its caller has given up, and an INSERT finished without one
+                // of its blocks would commit short.
+                if W::is_abandoned(&cmd) {
+                    break;
+                }
                 worker.handle(cmd).instrument(caller_span).await;
             }
         };
@@ -275,6 +285,10 @@ mod tests {
                 }
             }
             std::future::ready(())
+        }
+
+        fn is_abandoned(cmd: &CounterCmd) -> bool {
+            matches!(cmd, CounterCmd::Get(reply) if reply.is_closed())
         }
 
         fn on_shutdown(&mut self) -> impl Future<Output = ()> + Send + '_ {
@@ -408,6 +422,9 @@ mod tests {
         struct Stuck(Arc<Notify>, Arc<Notify>);
         impl CommandWorker for Stuck {
             type Command = ();
+            fn is_abandoned((): &()) -> bool {
+                false
+            }
             fn name() -> &'static str {
                 "stuck"
             }
@@ -437,7 +454,7 @@ mod tests {
 
     // Current-thread runtime: the worker has not run when the shutdown is signalled.
     #[tokio::test]
-    async fn shutdown_handles_the_commands_already_queued() {
+    async fn shutdown_handles_queued_commands_up_to_an_abandoned_one() {
         let control = spawn(
             Counter {
                 n: 0,
@@ -450,10 +467,17 @@ mod tests {
         handle.send(CounterCmd::Inc).await.unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(CounterCmd::Get(tx)).await.unwrap();
+        let (abandoned, _) = oneshot::channel();
+        handle.send(CounterCmd::Get(abandoned)).await.unwrap();
+        let (behind, unanswered) = oneshot::channel();
+        handle.send(CounterCmd::Get(behind)).await.unwrap();
 
         control.shutdown().await.unwrap();
 
         assert_eq!(rx.await.expect("a queued command is answered"), 2);
+        unanswered
+            .await
+            .expect_err("nothing runs behind an abandoned command");
     }
 
     #[tokio::test(start_paused = true)]
@@ -461,6 +485,9 @@ mod tests {
         struct Stuck(Arc<Notify>);
         impl CommandWorker for Stuck {
             type Command = ();
+            fn is_abandoned((): &()) -> bool {
+                false
+            }
             fn name() -> &'static str {
                 "stuck-queued"
             }
@@ -494,6 +521,9 @@ mod tests {
         struct Panicky;
         impl CommandWorker for Panicky {
             type Command = ();
+            fn is_abandoned((): &()) -> bool {
+                false
+            }
             fn name() -> &'static str {
                 "panicky"
             }

@@ -1186,6 +1186,17 @@ impl CommandWorker for ConnectionActor {
         "clickhouse.tcp-connection"
     }
 
+    fn is_abandoned(cmd: &Self::Command) -> bool {
+        match cmd {
+            ConnectionCmd::Ping { reply }
+            | ConnectionCmd::ExecuteQuery { reply, .. }
+            | ConnectionCmd::SendInsertBlock { reply, .. }
+            | ConnectionCmd::FinishInsert { reply } => reply.is_closed(),
+            ConnectionCmd::BeginInsert { reply, .. } => reply.is_closed(),
+            ConnectionCmd::ExecuteStream { issued, .. } => issued.is_closed(),
+        }
+    }
+
     async fn handle(&mut self, cmd: Self::Command) {
         // A command queued behind the one that poisoned the stream must not reach it.
         // An open INSERT still drains first, so a rejection buffered ahead of a close surfaces.
