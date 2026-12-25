@@ -98,9 +98,9 @@ const DEFAULT_CMD_CHANNEL: usize = 16;
 /// without doubling the buffered block count.
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 
-/// Upper bound on how long the actor waits to drain response packets to
-/// EndOfStream after sending a Cancel or after a server Exception. A
-/// wedged server that ignores Cancel must not hold the actor task, and
+/// Upper bound on how long the actor waits for EndOfStream after sending a
+/// Cancel, and after the last block of an INSERT whose caller set no bound of
+/// its own. A server that never answers must not hold the actor task, and
 /// thereby its pool slot, indefinitely.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -177,8 +177,12 @@ pub(crate) enum ConnectionCmd {
     /// Terminate an INSERT session. The actor writes the empty-block
     /// sentinel, drains response packets to EndOfStream (or surfaces
     /// an Exception that arrives in between), then returns the actor
-    /// to [`ActorState::Idle`] so the connection can be reused.
-    FinishInsert { reply: oneshot::Sender<Result<()>> },
+    /// to [`ActorState::Idle`] so the connection can be reused. `limit`
+    /// bounds the whole of it, [`DRAIN_TIMEOUT`] when `None`.
+    FinishInsert {
+        limit: Option<Duration>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     /// Run a streaming SELECT, forwarding each server packet through
     /// `results`. `issued` answers once the query is on the wire, or with
     /// the error that kept it off. Receiver drop triggers a protocol Cancel
@@ -467,14 +471,20 @@ impl ConnectionHandle {
     ///
     /// [`Error::Custom`] if no INSERT is active, [`Error::ServerException`] if
     /// the server rejected the INSERT on commit, or an I/O error, which a
-    /// closed connection and a server that never answers are too.
+    /// closed connection and a server that has not answered in 30 s are too.
     ///
     /// After an I/O error the outcome is unknown: the INSERT may be stored, so
     /// sending its rows again can store them twice.
     pub async fn finish_insert(&self) -> Result<()> {
+        self.finish_insert_within(None).await
+    }
+
+    /// [`Self::finish_insert`] waiting `limit` for the server's answer, past
+    /// which it fails with [`Error::TimedOut`] and poisons the connection.
+    pub(crate) async fn finish_insert_within(&self, limit: Option<Duration>) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.inner
-            .send(ConnectionCmd::FinishInsert { reply })
+            .send(ConnectionCmd::FinishInsert { limit, reply })
             .await
             .map_err(cut_off_by_close)?;
         rx.await.map_err(|_| {
@@ -1030,15 +1040,27 @@ impl ConnectionActor {
 
     /// Terminate an INSERT session: write the empty-block sentinel,
     /// drain response packets to EndOfStream (or surface an
-    /// Exception). Caller's `handle()` arm returns the actor to Idle
-    /// regardless of outcome.
-    async fn do_finish_insert(&mut self) -> Result<()> {
-        let write = writer::send_empty_block(&mut self.writer, self.server_hello.revision);
-        if let Err(e) = bounded_io(self.read_timeout, write).await {
-            self.poisoned.store(true, Ordering::Release);
-            return Err(may_be_stored(e));
-        }
-        self.drain_to_end_of_stream().await.map_err(may_be_stored)
+    /// Exception), all within `limit`. Caller's `handle()` arm returns the
+    /// actor to Idle regardless of outcome.
+    async fn do_finish_insert(&mut self, limit: Option<Duration>) -> Result<()> {
+        let finish = async {
+            let write = writer::send_empty_block(&mut self.writer, self.server_hello.revision);
+            bounded_io(self.read_timeout, write)
+                .await
+                .inspect_err(|_| self.poisoned.store(true, Ordering::Release))?;
+            self.read_to_end_of_stream().await
+        };
+        let outcome = tokio::time::timeout(limit.unwrap_or(DRAIN_TIMEOUT), finish).await;
+        outcome
+            .unwrap_or_else(|_| {
+                self.poisoned.store(true, Ordering::Release);
+                Err(if limit.is_some() {
+                    Error::TimedOut
+                } else {
+                    drain_expired()
+                })
+            })
+            .map_err(may_be_stored)
     }
 
     /// Streaming SELECT body: forward every packet the reader sub-task
@@ -1140,43 +1162,40 @@ impl ConnectionActor {
     }
 
     /// Drain response packets until EndOfStream, bounded by
-    /// [`DRAIN_TIMEOUT`]. Used after sending Cancel (post caller-drop)
-    /// or after a server Exception so the next caller starts on a
-    /// clean stream pointer.
+    /// [`DRAIN_TIMEOUT`]. Used after sending Cancel (post caller-drop) so the
+    /// next caller starts on a clean stream pointer.
     ///
     /// On timeout the connection is poisoned, so the pool's `recycle`
     /// refuses it on the `is_alive()` check.
     async fn drain_to_end_of_stream(&mut self) -> Result<()> {
-        let drain = async {
-            loop {
-                match self.pkt_rx.recv().await {
-                    Some(ReaderMessage::Packet(ServerPacket::EndOfStream)) => return Ok(()),
-                    Some(ReaderMessage::Packet(ServerPacket::Exception(exc))) => {
-                        // The caller already has its own error; this one
-                        // only affects the drain's return value.
-                        return Err(exc.into_error());
-                    }
-                    Some(ReaderMessage::Packet(_)) => {}
-                    Some(ReaderMessage::Error(e)) => {
-                        self.poisoned.store(true, Ordering::Release);
-                        return Err(e);
-                    }
-                    None => {
-                        self.poisoned.store(true, Ordering::Release);
-                        return Err(cut_off("tcp: reader sub-task exited mid-drain"));
-                    }
-                }
-            }
-        };
+        let drain = self.read_to_end_of_stream();
         let Ok(drained) = tokio::time::timeout(DRAIN_TIMEOUT, drain).await else {
             self.poisoned.store(true, Ordering::Release);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("tcp: drain to EndOfStream exceeded {DRAIN_TIMEOUT:?}"),
-            )
-            .into());
+            return Err(drain_expired());
         };
         drained
+    }
+
+    /// Discard response packets until EndOfStream or an Exception, with no
+    /// bound of its own.
+    async fn read_to_end_of_stream(&mut self) -> Result<()> {
+        loop {
+            match self.pkt_rx.recv().await {
+                Some(ReaderMessage::Packet(ServerPacket::EndOfStream)) => return Ok(()),
+                Some(ReaderMessage::Packet(ServerPacket::Exception(exc))) => {
+                    return Err(exc.into_error());
+                }
+                Some(ReaderMessage::Packet(_)) => {}
+                Some(ReaderMessage::Error(e)) => {
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(e);
+                }
+                None => {
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(cut_off("tcp: reader sub-task exited mid-drain"));
+                }
+            }
+        }
     }
 }
 
@@ -1226,7 +1245,7 @@ impl CommandWorker for ConnectionActor {
             (
                 ActorState::Idle,
                 ConnectionCmd::SendInsertBlock { reply, .. }
-                | ConnectionCmd::FinishInsert { reply },
+                | ConnectionCmd::FinishInsert { reply, .. },
             ) => {
                 let _ = reply.send(Err(Error::Custom("tcp: no INSERT session active".into())));
             }
@@ -1292,8 +1311,8 @@ impl CommandWorker for ConnectionActor {
                 self.do_send_insert_block(column_bytes, num_columns, num_rows, reply)
                     .await;
             }
-            (ActorState::InsertActive, ConnectionCmd::FinishInsert { reply }) => {
-                let result = self.do_finish_insert().await;
+            (ActorState::InsertActive, ConnectionCmd::FinishInsert { limit, reply }) => {
+                let result = self.do_finish_insert(limit).await;
                 // The session is over either way, so return to Idle and
                 // leave the connection reusable for non-INSERT commands.
                 self.state = ActorState::Idle;
@@ -1399,6 +1418,15 @@ pub(crate) fn cut_off(why: &'static str) -> Error {
     std::io::Error::new(std::io::ErrorKind::ConnectionAborted, why).into()
 }
 
+/// No EndOfStream arrived within [`DRAIN_TIMEOUT`].
+fn drain_expired() -> Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("tcp: drain to EndOfStream exceeded {DRAIN_TIMEOUT:?}"),
+    )
+    .into()
+}
+
 /// Add to `e`'s text that the INSERT it ended may be stored, without changing
 /// how it classifies. A server exception is the server's own answer, and
 /// [`Error::TimedOut`] carries no text.
@@ -1423,7 +1451,8 @@ fn refuse_unsent(cmd: ConnectionCmd, why: &'static str) {
         ConnectionCmd::Ping { reply } | ConnectionCmd::ExecuteQuery { reply, .. } => {
             let _ = reply.send(Err(refusal()));
         }
-        ConnectionCmd::SendInsertBlock { reply, .. } | ConnectionCmd::FinishInsert { reply } => {
+        ConnectionCmd::SendInsertBlock { reply, .. }
+        | ConnectionCmd::FinishInsert { reply, .. } => {
             let _ = reply.send(Err(may_be_stored(cut_off(why))));
         }
         ConnectionCmd::BeginInsert { reply, .. } => {
@@ -1751,7 +1780,7 @@ mod tests {
             num_rows: 1,
             reply,
         });
-        let finish = refused(|reply| ConnectionCmd::FinishInsert { reply });
+        let finish = refused(|reply| ConnectionCmd::FinishInsert { limit: None, reply });
         let stream = refused(|issued| ConnectionCmd::ExecuteStream {
             query_id: String::new(),
             query: String::new(),

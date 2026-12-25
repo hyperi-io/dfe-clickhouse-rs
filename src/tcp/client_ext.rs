@@ -10,6 +10,7 @@
 //! module only routes pooled handles into it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use deadpool::managed::Object;
 
@@ -205,15 +206,22 @@ impl TcpInsertSession {
     /// # Errors
     ///
     /// [`Error::ServerException`] if the server rejected the INSERT on
-    /// commit, or an I/O or drain-timeout error.
+    /// commit, or an I/O error, which a server that has not answered in 30 s
+    /// is too.
     ///
     /// After any error but a server exception the outcome is unknown: the
     /// server may have stored every row and its answer never arrived. Such an
     /// error can be [retriable][Error::is_retriable], and sending the rows
     /// again can store them twice. Where that matters, set
     /// `insert_deduplication_token` on a table that deduplicates inserts.
-    pub async fn finish(mut self) -> Result<()> {
-        let result = self.handle.finish_insert().await;
+    pub async fn finish(self) -> Result<()> {
+        self.finish_within(None).await
+    }
+
+    /// [`Self::finish`] waiting `limit` for the server's answer, past which it
+    /// fails with [`Error::TimedOut`].
+    pub(crate) async fn finish_within(mut self, limit: Option<Duration>) -> Result<()> {
+        let result = self.handle.finish_insert_within(limit).await;
         if let Err(ref e) = result {
             poison_unless_server_rejected(&self.handle, e);
         }

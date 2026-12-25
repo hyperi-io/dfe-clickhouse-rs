@@ -111,7 +111,8 @@ pub struct InsertTimeouts {
     /// Bound on the schema read, on opening the INSERT, and on handing over
     /// each chunk or block.
     pub send: Option<Duration>,
-    /// Bound on the server's answer once every row is sent.
+    /// Bound on the server's answer once every row is sent. Over TCP `None`
+    /// is 30 s.
     pub end: Option<Duration>,
 }
 
@@ -703,7 +704,10 @@ impl DynamicInsert {
                 native,
                 mut block,
             } => match send_block(&session, &native, &mut block, &full, self.timeouts.send).await {
-                Ok(()) => within(self.timeouts.end, session.finish())
+                // The connection holds the one timer: a second here could
+                // drop the wait while the connection still reads the answer.
+                Ok(()) => session
+                    .finish_within(self.timeouts.end)
                     .await
                     .map_err(|e| classify_error(&full, e)),
                 Err(e) => {
@@ -1310,7 +1314,10 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
 
         use super::*;
-        use crate::tcp::mock::{refuse_one_handshake, serve_one_handshake, write_schema_block};
+        use crate::tcp::mock::{
+            read_to_empty_block, refuse_one_handshake, serve_one_handshake, write_end_of_stream,
+            write_schema_block,
+        };
 
         fn rows() -> (Arc<DynamicSchema>, Map<String, Value>) {
             let schema = Arc::new(DynamicSchema::from_columns(
@@ -1446,48 +1453,89 @@ mod tests {
             let _sock = server.await.unwrap();
         }
 
-        /// A server that takes the rows and never answers ends the commit at
-        /// the drain limit, which says nothing about the rows. No timeout is
-        /// set, so nothing else can end it.
+        /// `end` bounds the server's final answer, or 30 s without one, and an
+        /// answer inside the bound commits. A lost answer says nothing about
+        /// the rows, and its connection is never handed out again.
         #[tokio::test]
-        async fn a_commit_the_server_never_answers_is_retriable() {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap().to_string();
-            let (taken, rows_taken) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(async move {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                serve_one_handshake(&mut sock).await;
-                let mut buf = [0u8; 4096];
-                assert!(sock.read(&mut buf).await.unwrap() > 0, "the query");
-                write_schema_block(&mut sock, &[("n", "UInt64"), ("_json", "String")]).await;
-                assert!(sock.read(&mut buf).await.unwrap() > 0, "the rows");
-                taken.send(()).unwrap();
-                std::future::pending::<()>().await;
-            });
-            let (schema, row) = rows();
-            let client = TcpClient::new(addr).with_read_timeout(None);
-            let mut insert = DynamicInsert::tcp(client, "db", "t", schema)
-                .with_timeouts(InsertTimeouts::new(None, None));
-            insert.write_map(&row).await.expect("the row buffers");
-            let commit = tokio::spawn(insert.end());
-            rows_taken.await.unwrap();
+        async fn the_end_bound_decides_how_long_a_commit_waits() {
+            const FALLBACK: u64 = 30;
+            let mut wrong = Vec::new();
+            for (end, answer_at) in [
+                (None, None),
+                (Some(10), None),
+                (Some(45), None),
+                (Some(45), Some(40)),
+            ] {
+                let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+                let addr = listener.local_addr().unwrap().to_string();
+                let accepting = Arc::clone(&listener);
+                let (taken, rows_taken) = tokio::sync::oneshot::channel();
+                let server = tokio::spawn(async move {
+                    let (mut sock, _) = accepting.accept().await.unwrap();
+                    serve_one_handshake(&mut sock).await;
+                    read_to_empty_block(&mut sock).await;
+                    write_schema_block(&mut sock, &[("n", "UInt64"), ("_json", "String")]).await;
+                    read_to_empty_block(&mut sock).await;
+                    let answer = answer_at.map(|s| tokio::time::sleep(Duration::from_secs(s)));
+                    taken.send(()).unwrap();
+                    match answer {
+                        Some(due) => due.await,
+                        None => std::future::pending().await,
+                    }
+                    write_end_of_stream(&mut sock).await;
+                    sock
+                });
+                let (schema, row) = rows();
+                let client = TcpClient::new(addr).with_read_timeout(None);
+                // Built before the clone, which shares only a pool that exists.
+                client.pool();
+                let mut insert = DynamicInsert::tcp(client.clone(), "db", "t", schema)
+                    .with_timeouts(InsertTimeouts::new(None, end.map(Duration::from_secs)));
+                insert.write_map(&row).await.expect("the row buffers");
+                let commit = tokio::spawn(insert.end());
+                rows_taken.await.unwrap();
 
-            tokio::time::pause();
-            for _ in 0..100 {
-                if commit.is_finished() {
-                    break;
+                // Stepped by hand while a timer decides the outcome, and real
+                // again once the answer is on the socket.
+                tokio::time::pause();
+                let began = tokio::time::Instant::now();
+                while !commit.is_finished() && !server.is_finished() {
+                    assert!(began.elapsed() < Duration::from_secs(120), "no bound");
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    for _ in 0..20 {
+                        tokio::task::yield_now().await;
+                    }
                 }
-                tokio::time::advance(Duration::from_secs(60)).await;
-                tokio::task::yield_now().await;
+                let waited = began.elapsed().as_secs();
+                tokio::time::resume();
+                let outcome = commit.await.unwrap();
+
+                let due = answer_at.or(end).unwrap_or(FALLBACK);
+                let ended = match &outcome {
+                    Ok(stored) => answer_at.is_some() && *stored == 1,
+                    // The caller's bound is `TimedOut`, the fallback says why.
+                    Err(e @ DynamicError::Transport { .. }) => {
+                        answer_at.is_none()
+                            && e.is_retriable()
+                            && e.is_timed_out() == end.is_some()
+                            && e.to_string().contains("may be stored") == end.is_none()
+                    }
+                    Err(_) => false,
+                };
+                let reused = tokio::select! {
+                    _ = listener.accept() => false,
+                    _ = client.acquire() => true,
+                };
+                // tokio rounds a deadline up to a millisecond, a step late here.
+                let on_time = (due..=due + 1).contains(&waited);
+                if !ended || !on_time || reused != outcome.is_ok() {
+                    wrong.push(format!(
+                        "end {end:?}, answer {answer_at:?}: {waited} s, reused {reused}, {outcome:?}"
+                    ));
+                }
+                server.abort();
             }
-            assert!(commit.is_finished(), "the drain limit ends the commit");
-            let err = commit.await.unwrap().expect_err("nothing was confirmed");
-            assert!(matches!(err, DynamicError::Transport { .. }), "got {err:?}");
-            assert!(err.is_retriable());
-            for part in ["exceeded", "may be stored"] {
-                assert!(err.to_string().contains(part), "{err}");
-            }
-            server.abort();
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
 
         /// The insert's own bounds end each step against a server that opens

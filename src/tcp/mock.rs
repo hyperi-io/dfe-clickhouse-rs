@@ -49,6 +49,33 @@ pub(crate) async fn refuse_one_handshake(sock: &mut TcpStream, code: i32, messag
     write_exception(sock, code, message).await;
 }
 
+/// Read up to and including the empty block that ends a Query packet, or the
+/// rows of an INSERT.
+#[cfg(feature = "dynamic")]
+pub(crate) async fn read_to_empty_block(sock: &mut TcpStream) {
+    use tokio::io::AsyncReadExt;
+    let mut empty = Vec::new();
+    crate::tcp::writer::send_empty_block(&mut empty, DBMS_TCP_PROTOCOL_VERSION)
+        .await
+        .unwrap();
+    let mut read = Vec::new();
+    while !read.ends_with(&empty) {
+        assert!(
+            sock.read_buf(&mut read).await.unwrap() > 0,
+            "the client hung up"
+        );
+    }
+}
+
+/// Tell the client its query is done.
+#[cfg(feature = "dynamic")]
+pub(crate) async fn write_end_of_stream(sock: &mut TcpStream) {
+    sock.write_var_uint(ServerPacketId::EndOfStream as u64)
+        .await
+        .unwrap();
+    sock.flush().await.unwrap();
+}
+
 /// Write an Exception packet with no nested cause. A server sends no
 /// EndOfStream after one.
 pub(crate) async fn write_exception(sock: &mut TcpStream, code: i32, message: &str) {
