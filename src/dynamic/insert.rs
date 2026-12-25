@@ -916,20 +916,26 @@ const SCHEMA_DRIFT_CODES: &[i32] = &[
     117, // INCORRECT_DATA
 ];
 
-/// ClickHouse error codes that reject the client's login. No row was read, so
-/// the same rows land once the login is put right.
-const LOGIN_CODES: &[i32] = &[
+/// ClickHouse error codes that reject the client's login or its grants. They
+/// say nothing about the rows, which land once the access is put right.
+const ACCESS_CODES: &[i32] = &[
     192, // UNKNOWN_USER
     193, // WRONG_PASSWORD
     194, // REQUIRED_PASSWORD
     195, // IP_ADDRESS_NOT_ALLOWED
+    291, // DATABASE_ACCESS_DENIED
+    497, // ACCESS_DENIED
     516, // AUTHENTICATION_FAILED
 ];
 
 /// Whether a fresh attempt may succeed because nothing is wrong with the rows:
 /// a timeout, a failed connect, a connection the server dropped, a poisoned
-/// handle or a server code worth retrying.
+/// handle or a server code worth retrying. Rows are encoded in memory, so an
+/// I/O error of any kind came from the socket.
 fn is_transport_failure(e: &crate::Error) -> bool {
+    if matches!(e, crate::Error::Other(source) if source.is::<std::io::Error>()) {
+        return true;
+    }
     #[cfg(feature = "tcp")]
     {
         crate::tcp::retry::is_retriable_transport(e)
@@ -951,9 +957,9 @@ fn transport(full_table: &str, source: crate::Error) -> DynamicError {
 /// (the cached schema is stale) or a rejection of the rows themselves. One that
 /// is a [`DynamicError`] already keeps its class.
 ///
-/// Transport comes first: a timeout, a dropped connection or a rejected login
-/// says nothing about the rows, and reporting it as an encoding error gets good
-/// rows dead-lettered.
+/// Transport comes first: a timeout, a dropped connection, a rejected login or a
+/// missing grant says nothing about the rows, and reporting it as an encoding
+/// error gets good rows dead-lettered.
 ///
 /// The code is read structurally wherever the error carries one, typed over TCP
 /// or the `Code: N` head of an HTTP body, so this does not become a second
@@ -965,7 +971,7 @@ fn classify_error(full_table: &str, e: impl Into<crate::Error>) -> DynamicError 
         err => err,
     };
     let code = err.server_code();
-    if is_transport_failure(&err) || code.is_some_and(|c| LOGIN_CODES.contains(&c)) {
+    if is_transport_failure(&err) || code.is_some_and(|c| ACCESS_CODES.contains(&c)) {
         return transport(full_table, err);
     }
     let msg = err.to_string();
@@ -1236,9 +1242,21 @@ mod tests {
             ("broken pipe", io(ErrorKind::BrokenPipe)),
             ("eof", io(ErrorKind::UnexpectedEof)),
             ("reset", io(ErrorKind::ConnectionReset)),
+            ("aborted", io(ErrorKind::ConnectionAborted)),
+            ("corrupt tls record", io(ErrorKind::InvalidData)),
+            ("blocked socket", io(ErrorKind::PermissionDenied)),
             ("memory limit", server(241)),
             ("too many parts", server(252)),
             ("rejected login", server(516)),
+            ("missing grant", server(497)),
+            ("no access to the database", server(291)),
+            (
+                "missing grant over http",
+                crate::Error::BadResponse(
+                    "Code: 497. DB::Exception: loader: Not enough privileges. (ACCESS_DENIED)"
+                        .into(),
+                ),
+            ),
             (
                 "rejected login over http",
                 crate::Error::BadResponse(
@@ -1271,7 +1289,6 @@ mod tests {
         let terminal: Vec<(&str, crate::Error)> = vec![
             ("constraint", server(469)),
             ("custom", crate::Error::Custom("bad row".into())),
-            ("io other kind", io(ErrorKind::PermissionDenied)),
         ];
         for (what, err) in terminal {
             let classified = classify_error("db.t", err);
@@ -1427,6 +1444,50 @@ mod tests {
             assert!(err.is_retriable());
             assert!(err.to_string().contains("may be stored"), "{err}");
             let _sock = server.await.unwrap();
+        }
+
+        /// A server that takes the rows and never answers ends the commit at
+        /// the drain limit, which says nothing about the rows. No timeout is
+        /// set, so nothing else can end it.
+        #[tokio::test]
+        async fn a_commit_the_server_never_answers_is_retriable() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let (taken, rows_taken) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                serve_one_handshake(&mut sock).await;
+                let mut buf = [0u8; 4096];
+                assert!(sock.read(&mut buf).await.unwrap() > 0, "the query");
+                write_schema_block(&mut sock, &[("n", "UInt64"), ("_json", "String")]).await;
+                assert!(sock.read(&mut buf).await.unwrap() > 0, "the rows");
+                taken.send(()).unwrap();
+                std::future::pending::<()>().await;
+            });
+            let (schema, row) = rows();
+            let client = TcpClient::new(addr).with_read_timeout(None);
+            let mut insert = DynamicInsert::tcp(client, "db", "t", schema)
+                .with_timeouts(InsertTimeouts::new(None, None));
+            insert.write_map(&row).await.expect("the row buffers");
+            let commit = tokio::spawn(insert.end());
+            rows_taken.await.unwrap();
+
+            tokio::time::pause();
+            for _ in 0..100 {
+                if commit.is_finished() {
+                    break;
+                }
+                tokio::time::advance(Duration::from_secs(60)).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(commit.is_finished(), "the drain limit ends the commit");
+            let err = commit.await.unwrap().expect_err("nothing was confirmed");
+            assert!(matches!(err, DynamicError::Transport { .. }), "got {err:?}");
+            assert!(err.is_retriable());
+            for part in ["exceeded", "may be stored"] {
+                assert!(err.to_string().contains(part), "{err}");
+            }
+            server.abort();
         }
 
         /// The insert's own bounds end each step against a server that opens

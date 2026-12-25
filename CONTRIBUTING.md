@@ -103,7 +103,7 @@ Three ways a passing run misleads:
 | It looks like | It is actually | Where |
 |---|---|---|
 | `-D warnings` covers the crate | It reaches the `features: all` set alone. The feature matrix lints each feature set under clippy and names its warnings without failing, because `quality.rust.feature_matrix.warnings` defaults to `warn`, so feature-gated dead code and feature-conditional lints pass | `.hyperi-ci.yaml` |
-| The live tests ran | CI never runs the `#[ignore]`d tests in `tests/*_live.rs`. They need a ClickHouse cluster through `CLICKHOUSE_DFE_ENV_FILE`, and CI runs hyperi-ci's `core` test tier, which skips ignored tests | `tests/*_live.rs` |
+| The live tests ran | CI never runs the `#[ignore]`d tests in `tests/*_live.rs`. They need a ClickHouse cluster through `CLICKHOUSE_DFE_ENV_FILE` with at least two replicas, because they set `insert_quorum=auto`. CI runs hyperi-ci's `core` test tier, which skips ignored tests | `tests/*_live.rs` |
 | Coverage is held | CI does not measure it. `coverage: false` is deliberate, because hyperi-ci reads `test.min_coverage` for Python alone. Measure out of band with `cargo llvm-cov --all-features --all-targets --summary-only`, keeping `--all-targets`, because a `--lib` run reads lower on the codec and invents regressions | `docs/coverage.md` |
 
 ### What tends to bite

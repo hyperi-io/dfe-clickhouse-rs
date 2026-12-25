@@ -69,11 +69,12 @@ pub enum DynamicError {
         table: String,
     },
     /// The insert failed in transit or on a transient server condition (a
-    /// timeout, a connection the server dropped, a server code worth
-    /// retrying), or its connection never opened (an unreachable server, a
-    /// rejected login, an unreadable CA file, a certificate refusal). Nothing
-    /// is wrong with the rows, so the batch is retriable and must not be
-    /// dead-lettered. Rows already sent may be stored.
+    /// timeout, a connection that broke or closed, a server code worth
+    /// retrying), its connection never opened (an unreachable server, a
+    /// rejected login, an unreadable CA file, a certificate refusal), or the
+    /// login lacks a grant. Nothing is wrong with the rows, so the batch is
+    /// retriable and must not be dead-lettered. Rows already sent may be
+    /// stored.
     #[error("transport failure inserting into '{table}': {source}")]
     Transport {
         /// Fully qualified `database.table`.
