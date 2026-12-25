@@ -56,20 +56,24 @@ const CONTAINER_MEMORY_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 /// `.config/nextest.toml`'s test-group does the same job instead.
 static ONE_SERVER: Semaphore = Semaphore::const_new(1);
 
-/// Sockets `testcontainers` will find without `DOCKER_HOST` being set.
-const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
-
+/// Whether `testcontainers` finds a runtime: `DOCKER_HOST`, or one of the
+/// sockets it looks for. Podman's is not one of them, so a Podman host sets
+/// `DOCKER_HOST`.
 fn docker_endpoint_exists() -> bool {
-    if std::env::var_os("DOCKER_HOST").is_some() {
-        return true;
-    }
-    if DOCKER_SOCKETS.iter().any(|s| Path::new(s).exists()) {
-        return true;
-    }
-    std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| {
-        let dir = Path::new(&dir);
-        dir.join("docker.sock").exists() || dir.join("podman/podman.sock").exists()
-    })
+    let under = |var: &str, sockets: &[&str]| {
+        std::env::var_os(var)
+            .is_some_and(|dir| sockets.iter().any(|s| Path::new(&dir).join(s).exists()))
+    };
+    std::env::var_os("DOCKER_HOST").is_some()
+        || Path::new("/var/run/docker.sock").exists()
+        || under(
+            "XDG_RUNTIME_DIR",
+            &[".docker/run/docker.sock", "docker.sock"],
+        )
+        || under(
+            "HOME",
+            &[".docker/run/docker.sock", ".docker/desktop/docker.sock"],
+        )
 }
 
 /// Gate every test on a container runtime: a missing endpoint fails under
@@ -95,8 +99,10 @@ struct Server {
     native_port: u16,
     http_port: u16,
     /// Native protocol over TLS, the certificate valid for `localhost` only.
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     secure_port: u16,
     /// PEM of the CA that signed the server's certificate.
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     tls_ca: Vec<u8>,
 }
 
@@ -228,6 +234,17 @@ impl Server {
     fn http(&self) -> UnifiedClient {
         UnifiedClient::Http(
             Client::default().with_url(format!("http://{}:{}", self.host, self.http_port)),
+        )
+    }
+
+    /// [`Self::http`] with the compression a default build uses, which
+    /// upstream's `test-util` feature turns off.
+    #[cfg(feature = "lz4")]
+    fn http_lz4(&self) -> UnifiedClient {
+        UnifiedClient::Http(
+            Client::default()
+                .with_url(format!("http://{}:{}", self.host, self.http_port))
+                .with_compression(clickhouse::Compression::Lz4),
         )
     }
 
@@ -421,14 +438,23 @@ async fn every_type_decodes_identically_on_both_transports() {
         }
     }
 
-    // Long enough that the offsets span many HTTP body chunks.
+    // Long enough that the offsets span many HTTP body chunks, and the last
+    // several 1 MiB LZ4 frames.
+    let over_http = [
+        ("http", http),
+        #[cfg(feature = "lz4")]
+        ("http with LZ4", server.http_lz4()),
+    ];
     for sql in [
         "SELECT [(number, '')] AS c FROM numbers(10000)",
         "SELECT range(number % 3) AS c FROM numbers(20000)",
         "SELECT map(number, number % 7) AS c FROM numbers(20000)",
+        "SELECT hex(sipHash128(number)) AS c FROM numbers(65000)",
     ] {
-        if let Err(e) = same_on_both(&tcp, &http, sql).await {
-            failures.push(format!("{sql}: {e}"));
+        for (name, http) in &over_http {
+            if let Err(e) = same_on_both(&tcp, http, sql).await {
+                failures.push(format!("{sql} over {name}: {e}"));
+            }
         }
     }
 
@@ -442,6 +468,25 @@ async fn every_type_decodes_identically_on_both_transports() {
     );
 }
 
+/// A window on each of two renderings from just before they first differ, or
+/// `None` when they are equal.
+fn first_difference(left: &str, right: &str) -> Option<(String, String)> {
+    let same = left
+        .bytes()
+        .zip(right.bytes())
+        .take_while(|(l, r)| l == r)
+        .count();
+    if same == left.len() && same == right.len() {
+        return None;
+    }
+    let window = |text: &str| -> String {
+        let from = same.saturating_sub(40);
+        let to = text.len().min(from + 120);
+        String::from_utf8_lossy(&text.as_bytes()[from..to]).into_owned()
+    };
+    Some((window(left), window(right)))
+}
+
 /// Read column `c` of `sql` on both transports and compare the two.
 async fn same_on_both(tcp: &UnifiedClient, http: &UnifiedClient, sql: &str) -> Result<(), String> {
     let over_tcp = tcp
@@ -453,11 +498,9 @@ async fn same_on_both(tcp: &UnifiedClient, http: &UnifiedClient, sql: &str) -> R
         .await
         .map_err(|e| format!("http SELECT failed: {e}"))?;
 
-    let (t, h) = (rendered(&over_tcp, "c")?, rendered(&over_http, "c")?);
-    if t == h {
-        Ok(())
-    } else {
-        Err(format!("tcp {t:.200} != http {h:.200}"))
+    match first_difference(&rendered(&over_tcp, "c")?, &rendered(&over_http, "c")?) {
+        None => Ok(()),
+        Some((t, h)) => Err(format!("tcp {t:?} != http {h:?}")),
     }
 }
 
@@ -1873,17 +1916,9 @@ async fn run_sparse_case(
                 .fetch_columns(&read(&dense))
                 .await
                 .map_err(|e| format!("dense SELECT failed: {e}"))?;
-            let (s, d) = (rendered(&over_sparse, "c")?, rendered(&over_dense, "c")?);
-            match s.bytes().zip(d.bytes()).position(|(a, b)| a != b) {
-                None if s.len() == d.len() => Ok(()),
-                at => {
-                    let at = at.unwrap_or(s.len().min(d.len())).saturating_sub(40);
-                    Err(format!(
-                        "sparse {:?} != dense {:?}",
-                        s.get(at..at + 120),
-                        d.get(at..at + 120)
-                    ))
-                }
+            match first_difference(&rendered(&over_sparse, "c")?, &rendered(&over_dense, "c")?) {
+                None => Ok(()),
+                Some((s, d)) => Err(format!("sparse {s:?} != dense {d:?}")),
             }
         }
     }
@@ -2698,7 +2733,7 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     require_docker!();
     let _one = ONE_SERVER.acquire().await.unwrap();
     let server = server().await;
-    let (tcp, http) = (server.tcp(), server.http());
+    let tcp = server.tcp();
     tcp.execute("CREATE DATABASE IF NOT EXISTS wire")
         .await
         .unwrap();
@@ -2711,12 +2746,15 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
             .with_setting("input_format_defaults_for_omitted_fields", "0"),
     );
 
+    let over_http = [
+        ("http", server.http()),
+        ("httpoff", http_defaults_off),
+        #[cfg(feature = "lz4")]
+        ("httplz4", server.http_lz4()),
+    ];
+
     let mut failures = Vec::new();
-    for (name, client) in [
-        ("http", &http),
-        ("httpoff", &http_defaults_off),
-        ("tcp", &tcp),
-    ] {
+    for (name, client) in over_http.iter().chain(&[("tcp", tcp.clone())]) {
         for (i, rows) in ORDERS.iter().enumerate() {
             let table = format!("defaults_{name}_{i}");
             tcp.execute(&format!(
@@ -2741,9 +2779,9 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     }
 
     tcp.execute("SYSTEM FLUSH LOGS").await.unwrap();
-    for (name, i) in ["http", "httpoff"]
-        .into_iter()
-        .flat_map(|name| (0..ORDERS.len()).map(move |i| (name, i)))
+    for (name, i) in over_http
+        .iter()
+        .flat_map(|(name, _)| (0..ORDERS.len()).map(move |i| (name, i)))
     {
         let inserts = tcp
             .fetch_columns(&format!(

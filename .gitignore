@@ -39,10 +39,9 @@ coverage.lcov
 tarpaulin-report.json
 cobertura.xml
 
-# The contents, not the directory, so the two negations below can match.
+# The contents, not the directory, so the negation below can match.
 /.cargo/*
 !/.cargo/config.toml
-!/.cargo/audit.toml
 
 # Git worktrees (local dev convenience)
 .worktrees/

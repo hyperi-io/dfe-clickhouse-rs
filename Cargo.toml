@@ -57,8 +57,9 @@ full = [
 ]
 
 [dependencies]
-# A crates.io release alone: CONTRIBUTING.md, "Stay close to upstream".
-clickhouse = { version = "0.15.3", default-features = false }
+# A crates.io release alone: CONTRIBUTING.md, "Stay close to upstream". Exact,
+# because `src/sql.rs` calls an escaper upstream may change in any release.
+clickhouse = { version = "=0.15.3", default-features = false }
 
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 bytes = ">=1.12.2, <2"

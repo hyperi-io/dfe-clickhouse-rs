@@ -5,6 +5,7 @@
 //! `crate::tcp::connection_actor`.
 
 use std::future::Future;
+use std::ops::ControlFlow;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
@@ -191,6 +192,39 @@ pub(crate) fn spawn<W: CommandWorker>(worker: W, capacity: usize) -> WorkerContr
     }
 }
 
+/// Run one command, or break on the shutdown signal. A command the signal
+/// beats to its first poll is refused, because it never started.
+///
+/// Shutdown interrupts a command in flight: one waiting on a silent peer with
+/// no deadline would otherwise outlive the pool that recycled it, socket and
+/// all.
+async fn handle_or_refuse<W: CommandWorker>(
+    worker: &mut W,
+    cmd: W::Command,
+    caller_span: Span,
+    shutdown_rx: &mut oneshot::Receiver<()>,
+) -> ControlFlow<()> {
+    let mut unstarted = Some(cmd);
+    let handled = async {
+        if let Some(cmd) = unstarted.take() {
+            worker.handle(cmd).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown_rx => {
+            if let Some(cmd) = unstarted {
+                W::refuse(cmd);
+            }
+            ControlFlow::Break(())
+        }
+        // `Instrument`, not `Span::enter`: an `Entered` guard held
+        // across an `.await` bleeds the caller's span onto
+        // whatever the runtime schedules next on this thread.
+        () = handled.instrument(caller_span) => ControlFlow::Continue(()),
+    }
+}
+
 async fn run<W: CommandWorker>(
     mut worker: W,
     mut rx: mpsc::Receiver<(W::Command, Span)>,
@@ -210,29 +244,13 @@ async fn run<W: CommandWorker>(
             break;
         };
 
-        // `Instrument`, not `Span::enter`: an `Entered` guard held
-        // across an `.await` bleeds the caller's span onto
-        // whatever the runtime schedules next on this thread.
         trace!(target: "clickhouse::worker", worker = name, "handling command");
-        // Shutdown interrupts a command in flight: one waiting on a
-        // silent peer with no deadline would otherwise outlive the
-        // pool that recycled it, socket and all.
-        let mut unstarted = Some(cmd);
-        let handled = async {
-            if let Some(cmd) = unstarted.take() {
-                worker.handle(cmd).await;
-            }
-        };
-        tokio::select! {
-            biased;
-            _ = &mut shutdown_rx => {
-                debug!(target: "clickhouse::worker", worker = name, "shutdown interrupted a command");
-                if let Some(cmd) = unstarted {
-                    W::refuse(cmd);
-                }
-                break;
-            }
-            () = handled.instrument(caller_span) => {}
+        if handle_or_refuse(&mut worker, cmd, caller_span, &mut shutdown_rx)
+            .await
+            .is_break()
+        {
+            debug!(target: "clickhouse::worker", worker = name, "shutdown interrupted a command");
+            break;
         }
     }
 
@@ -469,6 +487,29 @@ mod tests {
         control.shutdown().await.unwrap();
 
         assert_eq!(rx.await.expect("a queued command is answered"), REFUSED);
+    }
+
+    /// Shutdown can land after a command leaves the queue and before it runs.
+    #[tokio::test]
+    async fn shutdown_refuses_a_dequeued_command_it_beats() {
+        let mut worker = Counter {
+            n: 0,
+            on_shutdown_fired: Arc::new(Notify::new()),
+        };
+        let (shutdown, mut signalled) = oneshot::channel();
+        shutdown.send(()).unwrap();
+        let (tx, rx) = oneshot::channel();
+
+        let flow = handle_or_refuse(
+            &mut worker,
+            CounterCmd::Get(tx),
+            Span::none(),
+            &mut signalled,
+        )
+        .await;
+
+        assert!(flow.is_break());
+        assert_eq!(rx.await.expect("the command is answered"), REFUSED);
     }
 
     #[tokio::test(start_paused = true)]

@@ -11,10 +11,12 @@
 
 use std::sync::Arc;
 
+use deadpool::managed::Object;
+
 use crate::error::{Error, Result};
 use crate::tcp::connection_actor::ConnectionHandle;
 use crate::tcp::cursor::TcpRawCursor;
-use crate::tcp::pool::NativePool;
+use crate::tcp::pool::{NativePool, TcpConnectionManager};
 use crate::tcp::retry::{RetryPolicy, map_pool_error, run_with_retry};
 
 /// Default rows per Native block on the TCP insert path. Matches
@@ -154,7 +156,7 @@ fn poison_unless_server_rejected(conn: &ConnectionHandle, e: &Error) {
 /// connection instead of wedging the slot for every later borrower.
 #[non_exhaustive]
 pub struct TcpInsertSession {
-    handle: deadpool::managed::Object<crate::tcp::pool::TcpConnectionManager>,
+    handle: Object<TcpConnectionManager>,
     /// Set by [`Self::finish`] and [`Self::abort`]; while it is false the
     /// actor is still mid-INSERT and [`Drop`] must poison the connection.
     settled: bool,
@@ -178,7 +180,9 @@ impl TcpInsertSession {
     /// # Errors
     ///
     /// [`Error::ServerException`] if the server rejected an earlier
-    /// block (full-duplex detection), or an I/O error from the writer.
+    /// block (full-duplex detection), or an I/O error from the writer. After
+    /// any error but a server exception the rows sent so far may be stored,
+    /// this block's included.
     pub async fn send_block(
         &self,
         column_bytes: Vec<u8>,
@@ -202,6 +206,12 @@ impl TcpInsertSession {
     ///
     /// [`Error::ServerException`] if the server rejected the INSERT on
     /// commit, or an I/O or drain-timeout error.
+    ///
+    /// After any error but a server exception the outcome is unknown: the
+    /// server may have stored every row and its answer never arrived. Such an
+    /// error can be [retriable][Error::is_retriable], and sending the rows
+    /// again can store them twice. Where that matters, set
+    /// `insert_deduplication_token` on a table that deduplicates inserts.
     pub async fn finish(mut self) -> Result<()> {
         let result = self.handle.finish_insert().await;
         if let Err(ref e) = result {
@@ -258,6 +268,16 @@ pub async fn insert_native_via_pool(
     settings: &[(String, String)],
 ) -> Result<TcpInsertSession> {
     let conn = pool.get().await.map_err(map_pool_error)?;
+    open_insert(conn, query_id, sql, settings).await
+}
+
+/// [`insert_native_via_pool`] on a connection the caller holds.
+pub(crate) async fn open_insert(
+    conn: Object<TcpConnectionManager>,
+    query_id: &str,
+    sql: &str,
+    settings: &[(String, String)],
+) -> Result<TcpInsertSession> {
     let server_columns = match conn
         .begin_insert(
             query_id.to_string(),
@@ -290,11 +310,13 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::AsyncWriteExt;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpListener;
 
     use crate::native::io::{ClickHouseRead, ClickHouseWrite};
     use crate::tcp::handshake::HandshakeConfig;
-    use crate::tcp::mock::{serve_one_handshake, write_schema_block, write_uint64_payload_block};
+    use crate::tcp::mock::{
+        serve_one_handshake, write_exception, write_schema_block, write_uint64_payload_block,
+    };
     use crate::tcp::pool::{ConnectKindConfig, PoolConfig, build_pool};
     use crate::tcp::protocol::{ClientPacketId, ServerPacketId};
     use crate::tcp::retry::is_retriable_transport;
@@ -315,18 +337,6 @@ mod tests {
             )
             .expect("test pool builds"),
         )
-    }
-
-    async fn write_exception(sock: &mut TcpStream, code: i32, message: &str) {
-        sock.write_var_uint(ServerPacketId::Exception as u64)
-            .await
-            .unwrap();
-        sock.write_i32_le(code).await.unwrap();
-        sock.write_string(b"DB::Exception").await.unwrap();
-        sock.write_string(message.as_bytes()).await.unwrap();
-        sock.write_string(b"").await.unwrap();
-        AsyncWriteExt::write_u8(sock, 0).await.unwrap();
-        sock.flush().await.unwrap();
     }
 
     /// A rejected statement leaves the socket in a known-good state, so

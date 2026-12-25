@@ -76,8 +76,8 @@ pub enum Error {
     #[error("transient transport failure: {0}")]
     Transient(String),
     /// A connection could not be opened: an unresolvable host, a host
-    /// that resolved to no addresses, an empty endpoint list. Typed for
-    /// the same reason as [`Error::Transient`].
+    /// that resolved to no addresses, an empty endpoint list, a TLS trust that
+    /// could not be read. Typed for the same reason as [`Error::Transient`].
     #[error("connect failed: {0}")]
     Connect(String),
     #[error("timeout expired")]
@@ -149,11 +149,14 @@ impl From<Error> for io::Error {
 
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
-        // Unwraps an `Error` this crate boxed on the way out, so a round trip
-        // through `io::Error` keeps the variant.
+        // Unwraps an `Error` this crate or upstream boxed on the way out, so a
+        // round trip through `io::Error` keeps the variant.
         match error.downcast::<Self>() {
             Ok(inner) => inner,
-            Err(other) => Self::Other(other.into()),
+            Err(other) => match other.downcast::<clickhouse::error::Error>() {
+                Ok(upstream) => upstream.into(),
+                Err(foreign) => Self::Other(foreign.into()),
+            },
         }
     }
 }
@@ -331,6 +334,13 @@ mod tests {
         // io::Error -> Error
         let orig = Error::from(io);
         assert!(matches!(orig, Error::NotEnoughData));
+
+        // Upstream boxes its own error the same way in a response body.
+        let upstream = clickhouse::error::Error::BadResponse("Code: 202".into());
+        let unboxed = Error::from(io::Error::from(upstream));
+        assert!(matches!(unboxed, Error::BadResponse(_)), "{unboxed:?}");
+        assert_eq!(unboxed.server_code(), Some(202));
+        assert!(unboxed.is_retriable());
     }
 
     #[test]

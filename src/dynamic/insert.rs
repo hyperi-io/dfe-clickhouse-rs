@@ -489,13 +489,18 @@ impl DynamicInsert {
                 let token = client
                     .setting(DEDUP_TOKEN_SETTING)
                     .map(|token| split_token(token, &set, earlier));
-                // Empty query id: the server allocates one.
-                let session = within(
-                    self.timeouts.send,
-                    client.insert_native_with("", &sql, DEDUP_TOKEN_SETTING, token.as_deref()),
-                )
-                .await
-                .map_err(|e| classify_error(&full, e))?;
+                let opening = async {
+                    // No row has been sent, so whatever stops the connection
+                    // is not about the rows.
+                    let conn = client.acquire().await.map_err(|e| transport(&full, e))?;
+                    // Empty query id: the server allocates one.
+                    client
+                        .insert_native_on(conn, "", &sql, DEDUP_TOKEN_SETTING, token.as_deref())
+                        .await
+                };
+                let session = within(self.timeouts.send, opening)
+                    .await
+                    .map_err(|e| classify_error(&full, e))?;
                 if let Err(e) = check_server_types(&full, &columns, &session.server_columns) {
                     session.abort();
                     return Err(e);
@@ -659,7 +664,9 @@ impl DynamicInsert {
     ///
     /// # Errors
     ///
-    /// Returns [`DynamicError`] if the server rejects the insert.
+    /// Returns [`DynamicError`] if the server rejects the insert. After
+    /// [`DynamicError::Transport`] the rows may be stored, so a retry can
+    /// store them twice.
     pub async fn end(mut self) -> Result<u64, DynamicError> {
         let outcome = self.commit().await;
         self.after(outcome)?;
@@ -909,6 +916,16 @@ const SCHEMA_DRIFT_CODES: &[i32] = &[
     117, // INCORRECT_DATA
 ];
 
+/// ClickHouse error codes that reject the client's login. No row was read, so
+/// the same rows land once the login is put right.
+const LOGIN_CODES: &[i32] = &[
+    192, // UNKNOWN_USER
+    193, // WRONG_PASSWORD
+    194, // REQUIRED_PASSWORD
+    195, // IP_ADDRESS_NOT_ALLOWED
+    516, // AUTHENTICATION_FAILED
+];
+
 /// Whether a fresh attempt may succeed because nothing is wrong with the rows:
 /// a timeout, a failed connect, a connection the server dropped, a poisoned
 /// handle or a server code worth retrying.
@@ -923,25 +940,34 @@ fn is_transport_failure(e: &crate::Error) -> bool {
     }
 }
 
+fn transport(full_table: &str, source: crate::Error) -> DynamicError {
+    DynamicError::Transport {
+        table: full_table.to_string(),
+        source: Box::new(source),
+    }
+}
+
 /// Classify a sink error as a transport failure (retry the batch), schema drift
-/// (the cached schema is stale) or a rejection of the rows themselves.
+/// (the cached schema is stale) or a rejection of the rows themselves. One that
+/// is a [`DynamicError`] already keeps its class.
 ///
-/// Transport comes first: a timeout or a dropped connection says nothing about
-/// the rows, and reporting it as an encoding error gets good rows dead-lettered.
+/// Transport comes first: a timeout, a dropped connection or a rejected login
+/// says nothing about the rows, and reporting it as an encoding error gets good
+/// rows dead-lettered.
 ///
 /// The code is read structurally wherever the error carries one, typed over TCP
 /// or the `Code: N` head of an HTTP body, so this does not become a second
 /// opinion on what the server's message wording means. The substrings are the
 /// fallback for a rejection that carries no code at all, such as a proxy page.
 fn classify_error(full_table: &str, e: impl Into<crate::Error>) -> DynamicError {
-    let err: crate::Error = e.into();
-    if is_transport_failure(&err) {
-        return DynamicError::Transport {
-            table: full_table.to_string(),
-            source: Box::new(err),
-        };
-    }
+    let err = match e.into() {
+        crate::Error::Dynamic(classified) => return classified,
+        err => err,
+    };
     let code = err.server_code();
+    if is_transport_failure(&err) || code.is_some_and(|c| LOGIN_CODES.contains(&c)) {
+        return transport(full_table, err);
+    }
     let msg = err.to_string();
     let mismatch = match code {
         Some(code) => SCHEMA_DRIFT_CODES.contains(&code),
@@ -1212,6 +1238,15 @@ mod tests {
             ("reset", io(ErrorKind::ConnectionReset)),
             ("memory limit", server(241)),
             ("too many parts", server(252)),
+            ("rejected login", server(516)),
+            (
+                "rejected login over http",
+                crate::Error::BadResponse(
+                    "Code: 516. DB::Exception: loader: Authentication failed. \
+                     (AUTHENTICATION_FAILED)"
+                        .into(),
+                ),
+            ),
             (
                 "too many parts over http",
                 crate::Error::BadResponse(
@@ -1258,7 +1293,7 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
 
         use super::*;
-        use crate::tcp::mock::{serve_one_handshake, write_schema_block};
+        use crate::tcp::mock::{refuse_one_handshake, serve_one_handshake, write_schema_block};
 
         fn rows() -> (Arc<DynamicSchema>, Map<String, Value>) {
             let schema = Arc::new(DynamicSchema::from_columns(
@@ -1320,6 +1355,58 @@ mod tests {
             }
         }
 
+        /// A connection that never opens says nothing about the rows, whatever
+        /// stopped it, so the batch stays retriable with the cause as its
+        /// source.
+        #[tokio::test]
+        async fn a_connection_that_never_opens_is_retriable() {
+            let refusing = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let login = TcpClient::new(refusing.local_addr().unwrap().to_string());
+            let mut servers = vec![tokio::spawn(async move {
+                let (mut sock, _) = refusing.accept().await.unwrap();
+                refuse_one_handshake(&mut sock, 516, "loader: Authentication failed").await;
+            })];
+            let mut cases = vec![("rejected login", login, "Authentication failed")];
+            #[cfg(feature = "tls")]
+            {
+                let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = plain.local_addr().unwrap().to_string();
+                servers.push(tokio::spawn(async move {
+                    let (mut sock, _) = plain.accept().await.unwrap();
+                    sock.write_all(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+                        .await
+                        .unwrap();
+                    // Held until the client hangs up, so it reads the answer.
+                    let _ = sock.read_to_end(&mut Vec::new()).await;
+                }));
+                cases.push(("not TLS", TcpClient::new_tls(addr, "localhost"), "corrupt"));
+                let trust = crate::tls::TlsTrust {
+                    extra_roots: vec!["/no/such/ca.pem".into()],
+                    exclusive: true,
+                    ..crate::tls::TlsTrust::default()
+                };
+                let no_ca = TcpClient::new_tls("127.0.0.1:9", "localhost").with_tls_trust(trust);
+                cases.push(("missing CA file", no_ca, "/no/such/ca.pem"));
+            }
+
+            let (schema, row) = rows();
+            let mut wrong = Vec::new();
+            for (what, client, cause) in cases.drain(..) {
+                let mut insert = DynamicInsert::tcp(client, "db", "t", Arc::clone(&schema));
+                let err = insert.write_map(&row).await.expect_err(what);
+                if !(matches!(err, DynamicError::Transport { .. })
+                    && err.is_retriable()
+                    && err.to_string().contains(cause))
+                {
+                    wrong.push(format!("{what}: {err:?}"));
+                }
+            }
+            for server in servers.drain(..) {
+                server.await.unwrap();
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
         /// The server opens the INSERT and then closes: committing the block
         /// fails in transit, not because of the rows.
         #[tokio::test]
@@ -1338,6 +1425,7 @@ mod tests {
             let err = insert.end().await.expect_err("the server hung up");
             assert!(matches!(err, DynamicError::Transport { .. }), "got {err:?}");
             assert!(err.is_retriable());
+            assert!(err.to_string().contains("may be stored"), "{err}");
             let _sock = server.await.unwrap();
         }
 

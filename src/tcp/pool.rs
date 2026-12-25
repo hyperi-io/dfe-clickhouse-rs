@@ -113,9 +113,9 @@ pub struct TcpConnectionManager {
     /// [`PoolConfig::read_timeout`]. `None` leaves I/O bounded only by
     /// caller-side cancellation.
     pub read_timeout: Option<Duration>,
-    /// Budget for one whole `create`, shared across the endpoints it walks;
-    /// see [`PoolConfig::create_timeout`], whose `None` leaves only an
-    /// endpoint's last address unbounded.
+    /// Budget for connecting, shared across the endpoints one `create` walks,
+    /// and again for loading the TLS trust. See
+    /// [`PoolConfig::create_timeout`] for what `None` leaves unbounded.
     pub create_timeout: Option<Duration>,
 }
 
@@ -274,14 +274,14 @@ impl managed::Manager for TcpConnectionManager {
             ));
         }
         // A trust that cannot be read is an error, never a fall back to the
-        // default anchors. Its read is outside the budget, because a slow disk
-        // is not a slow endpoint.
+        // default anchors. Its read has a budget of its own, because a slow
+        // disk is not a slow endpoint.
         let kind = match &self.kind {
             ConnectKindConfig::Plain => ConnectKind::Plain,
             #[cfg(feature = "tls")]
             ConnectKindConfig::Tls { server_name } => ConnectKind::Tls {
                 server_name: server_name.clone(),
-                config: self.tls.config().await?,
+                config: self.tls.config(self.create_timeout).await?,
             },
             #[cfg(not(feature = "tls"))]
             ConnectKindConfig::Tls { .. } => {
@@ -403,6 +403,11 @@ pub struct PoolConfig {
     /// share is split the same way across the addresses its name resolves to.
     /// `None` bounds every address but an endpoint's last at the 10s default
     /// and waits on the last indefinitely.
+    ///
+    /// Loading a TLS trust is not part of that total. The pool loads it once,
+    /// and a connection that needs it waits this long again before it fails
+    /// with [`Error::Connect`], or indefinitely under `None`. The load carries
+    /// on, and the next connection waits for it rather than starting another.
     pub create_timeout: Option<Duration>,
     /// How long `Manager::recycle` may take before deadpool aborts
     /// it. `None` waits indefinitely.
@@ -1216,7 +1221,7 @@ mod tests {
 
     /// Fail closed: a CA file that cannot be read stops every connection with
     /// an error naming it, before anything is dialled, and the pool reads it
-    /// again on the next acquire.
+    /// again on the next acquire. Once read it is kept.
     #[cfg(feature = "tls")]
     #[tokio::test]
     async fn an_unreadable_ca_file_refuses_to_connect_until_it_is_there() {
@@ -1238,22 +1243,26 @@ mod tests {
         )
         .expect("a pool builds without reading its trust");
 
-        let Err(err) = pool.get().await else {
+        let Err(managed::PoolError::Backend(err)) = pool.get().await else {
             panic!("an unreadable CA file must refuse to connect")
         };
         assert!(
-            err.to_string().contains(&ca.display().to_string()),
-            "the error must name the CA file, got: {err}"
+            matches!(&err, Error::Connect(why) if why.contains(&ca.display().to_string())),
+            "a failed connect that names the CA file, got: {err:?}"
         );
 
         std::fs::write(&ca, include_str!("../testdata/test_ca.pem")).unwrap();
-        let Err(managed::PoolError::Backend(err)) = pool.get().await else {
-            panic!("nothing listens on the endpoint")
-        };
-        assert!(
-            crate::tcp::retry::is_retriable_transport(&err),
-            "with the file there the endpoint is dialled, got: {err}"
-        );
+        for file in ["there", "gone again"] {
+            let Err(managed::PoolError::Backend(err)) = pool.get().await else {
+                panic!("nothing listens on the endpoint")
+            };
+            assert_eq!(
+                reach(&err),
+                Reach::Refused,
+                "with the file {file} the endpoint is dialled, got: {err:?}"
+            );
+            let _ = std::fs::remove_file(&ca);
+        }
     }
 
     /// `(each address's failure in order, the one reported)`: an address that
