@@ -578,7 +578,8 @@ impl DynamicInsert {
     /// A row the encoder refuses leaves the insert as it was. A chunk or an
     /// INSERT that fails takes rows already counted with it, so every later
     /// call, [`end`][Self::end] included, fails with
-    /// [`DynamicError::Transport`]: send the whole batch again.
+    /// [`DynamicError::Transport`]: send the whole batch again. So does a
+    /// write whose future is dropped while it sends or commits.
     pub async fn write_map(&mut self, row: &Map<String, Value>) -> Result<(), DynamicError> {
         self.write(row, &[], None).await
     }
@@ -709,7 +710,8 @@ impl DynamicInsert {
     ///
     /// Returns [`DynamicError`] if the server rejects the insert, or if an
     /// earlier write failed and lost rows. After a retriable one the rows may
-    /// be stored, so a retry can store them twice.
+    /// be stored, so a retry can store them twice, and the same goes for
+    /// dropping this future before it ends.
     pub async fn end(mut self) -> Result<u64, DynamicError> {
         self.intact()?;
         let outcome = self.commit().await;
@@ -1351,57 +1353,100 @@ mod tests {
         }
     }
 
-    /// A rejected chunk loses rows the insert has counted, so the insert fails
-    /// from there on, whatever the caller does with the first error.
+    /// Rows lost in a rejected chunk, or in one whose write the caller dropped
+    /// half-way, fail the insert from there on: the insert has counted rows the
+    /// server never took.
     #[tokio::test]
-    async fn a_rejected_chunk_fails_the_whole_http_insert() {
+    async fn an_http_insert_that_lost_rows_never_ends_well() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut head = [0; 4096];
-            assert!(sock.read(&mut head).await.unwrap() > 0);
-            let body = "Code: 469. DB::Exception: Constraint violated. (VIOLATED_CONSTRAINT)";
-            let answer = format!(
-                "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\
-                 Content-Length: {}\r\n\r\n{body}",
-                body.len()
+        const WIDE: usize = 64 * 1024;
+
+        let mut wrong = Vec::new();
+        for rejected in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+            let taken = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&taken);
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut read = vec![0; 4096];
+                assert!(sock.read(&mut read).await.unwrap() > 0);
+                if rejected {
+                    let body =
+                        "Code: 469. DB::Exception: Constraint violated. (VIOLATED_CONSTRAINT)";
+                    let answer = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(answer.as_bytes()).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                    let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
+                    return;
+                }
+                // Takes nothing until the write is dropped, then every byte.
+                resumed.await.unwrap();
+                while !read.ends_with(b"0\r\n\r\n") {
+                    read.clear();
+                    if sock.read_buf(&mut read).await.unwrap() == 0 {
+                        return;
+                    }
+                    let rows = read.iter().map(|b| usize::from(*b == b'x')).sum();
+                    counted.fetch_add(rows, Ordering::Relaxed);
+                }
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+
+            let cache = DynamicSchemaCache::new(Duration::from_secs(300));
+            let columns = vec![ColumnDef::new("s", "String")];
+            cache.insert(
+                "db.t",
+                Arc::new(DynamicSchema::from_columns("db.t", columns)),
             );
-            sock.write_all(answer.as_bytes()).await.unwrap();
-            sock.shutdown().await.unwrap();
-            let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
-        });
+            let client = Client::default().with_url(url);
+            let mut insert = DynamicInsert::http(client, "db", "t", cache);
+            let wide = json!({ "s": "x".repeat(WIDE) });
+            let wide = wide.as_object().unwrap();
 
-        let cache = DynamicSchemaCache::new(Duration::from_secs(300));
-        let columns = vec![ColumnDef::new("s", "String")];
-        cache.insert(
-            "db.t",
-            Arc::new(DynamicSchema::from_columns("db.t", columns)),
-        );
-        let client = Client::default().with_url(url);
-        let mut insert = DynamicInsert::http(client, "db", "t", cache);
-        let wide = json!({ "s": "x".repeat(64 * 1024) });
-        let wide = wide.as_object().unwrap();
-
-        let mut rejection = None;
-        for _ in 0..4096 {
-            if let Err(e) = insert.write_map(wide).await {
-                rejection = Some(e);
-                break;
+            let mut lost = None;
+            for _ in 0..4096 {
+                let write = insert.write_map(wide);
+                match tokio::time::timeout(Duration::from_millis(250), write).await {
+                    Ok(Ok(())) => tokio::task::yield_now().await,
+                    failed_or_dropped => {
+                        lost = Some(failed_or_dropped);
+                        break;
+                    }
+                }
             }
-            tokio::task::yield_now().await;
-        }
-        let rejection = rejection.expect("the rejection reaches a write");
-        assert_eq!(rejection.server_code(), Some(469), "{rejection:?}");
-        let next = insert.write_map(wide).await;
-        let ended = insert.end().await;
-        server.abort();
+            match lost.expect("a write fails or stalls") {
+                Ok(outcome) => {
+                    let e = outcome.expect_err("only an error ends the loop");
+                    assert!(rejected && e.server_code() == Some(469), "{e:?}");
+                }
+                Err(_) => assert!(!rejected, "the rejection reaches a write"),
+            }
+            let _ = resume.send(());
+            let next = insert.write_map(wide).await;
+            let ended = tokio::time::timeout(Duration::from_secs(10), insert.end()).await;
+            server.abort();
 
-        let ended = ended.expect_err("the rejected rows were never stored");
-        assert!(ended.is_retriable(), "{ended:?}");
-        assert!(next.is_err(), "a later row was taken");
+            let retriable = |e: &DynamicError| e.is_retriable();
+            if !next.as_ref().is_err_and(retriable)
+                || !matches!(&ended, Ok(Err(e)) if e.is_retriable())
+            {
+                wrong.push(format!(
+                    "rejected {rejected}: next {next:?}, end {ended:?}, the server took {} rows",
+                    taken.load(Ordering::Relaxed) / WIDE
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The same classification, reached through the real sink: a server that
@@ -1586,14 +1631,34 @@ mod tests {
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
 
-        /// Rows lost before the end fail the end, at once and never as a count
-        /// of stored rows: an INSERT refused when a row with a new set of
-        /// defaulted columns commits it, and a block the server never takes.
+        /// How a TCP insert loses rows before its end.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Lost {
+            /// The server refuses the INSERT a row with a new set of defaulted
+            /// columns commits.
+            Refused,
+            /// The server never takes a block, past the `send` bound.
+            Stalled,
+            /// The caller drops the write that commits the earlier INSERT.
+            DroppedCommit,
+            /// The caller drops the write that sends a block.
+            DroppedBlock,
+        }
+
+        /// Rows lost before the end fail later writes and the end, at once and
+        /// never as a count of stored rows.
         #[tokio::test]
         async fn an_insert_that_lost_rows_never_ends_well() {
-            let bound = Some(Duration::from_millis(250));
+            let short = Duration::from_millis(250);
             let mut wrong = Vec::new();
-            for refused in [true, false] {
+            for case in [
+                Lost::Refused,
+                Lost::Stalled,
+                Lost::DroppedCommit,
+                Lost::DroppedBlock,
+            ] {
+                let commits = matches!(case, Lost::Refused | Lost::DroppedCommit);
+                let dropped = matches!(case, Lost::DroppedCommit | Lost::DroppedBlock);
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap().to_string();
                 let server = tokio::spawn(async move {
@@ -1601,8 +1666,10 @@ mod tests {
                     serve_one_handshake(&mut sock).await;
                     read_to_empty_block(&mut sock).await;
                     write_schema_block(&mut sock, &[("s", "String")]).await;
-                    if refused {
+                    if commits {
                         read_to_empty_block(&mut sock).await;
+                    }
+                    if case == Lost::Refused {
                         write_exception(&mut sock, 252, "too many parts").await;
                     }
                     std::future::pending::<()>().await;
@@ -1613,35 +1680,94 @@ mod tests {
                 ];
                 let schema = Arc::new(DynamicSchema::from_columns("db.t", columns));
                 let client = TcpClient::new(addr).with_read_timeout(None);
+                let bound = (!dropped).then_some(short);
                 let mut insert = DynamicInsert::tcp(client, "db", "t", schema)
                     .with_timeouts(InsertTimeouts::new(bound, bound));
                 let wide = json!({ "s": "x".repeat(256 * 1024) });
                 let wide = wide.as_object().unwrap();
+                let other = json!({ "s": "x", "d": "given" });
+                let other = other.as_object().unwrap();
 
-                let lost = if refused {
-                    insert.write_map(wide).await.expect("the row buffers");
-                    let other = json!({ "s": "x", "d": "given" });
-                    insert.write_map(other.as_object().unwrap()).await
+                // The caller's wait runs out only where the insert has no bound.
+                let patience = if dropped {
+                    short
                 } else {
-                    let mut outcome = Ok(());
-                    for _ in 0..4096 {
-                        outcome = insert.write_map(wide).await;
-                        if outcome.is_err() {
-                            break;
-                        }
-                    }
-                    outcome
+                    Duration::from_secs(5)
                 };
-                let lost = lost.expect_err("the rows are lost");
-                assert_eq!(lost.server_code().is_some(), refused, "{lost:?}");
+                let mut lost = Ok(Ok(()));
+                for i in 0..4096 {
+                    let row = if commits && i > 0 { other } else { wide };
+                    lost = tokio::time::timeout(patience, insert.write_map(row)).await;
+                    if !matches!(lost, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+                match lost {
+                    Ok(outcome) => {
+                        let e = outcome.expect_err("the rows are lost");
+                        assert!(!dropped, "{case:?}: {e:?}");
+                        assert_eq!(e.server_code().is_some(), commits, "{e:?}");
+                    }
+                    Err(_) => assert!(dropped, "{case:?}: the insert's own bound holds"),
+                }
 
-                match tokio::time::timeout(Duration::from_secs(5), insert.end()).await {
-                    Ok(Err(e)) if e.is_retriable() => {}
-                    other => wrong.push(format!("refused {refused}: {other:?}")),
+                let counted = insert.rows_written();
+                let next = tokio::time::timeout(Duration::from_secs(5), insert.write_map(other));
+                let next = next.await;
+                let ended = tokio::time::timeout(Duration::from_secs(5), insert.end()).await;
+                if !matches!(&next, Ok(Err(e)) if e.is_retriable())
+                    || !matches!(&ended, Ok(Err(e)) if e.is_retriable())
+                {
+                    wrong.push(format!(
+                        "{case:?}: {counted} counted, next {next:?}, end {ended:?}"
+                    ));
                 }
                 server.abort();
             }
             assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// Dropping `end` takes the insert with it and leaves its outcome
+        /// unknown, so its connection goes too: the next insert on the client
+        /// opens a new one and commits.
+        #[tokio::test]
+        async fn the_insert_after_a_dropped_end_gets_a_new_connection() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let mut held = Vec::new();
+                for answers in [false, true] {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    serve_one_handshake(&mut sock).await;
+                    read_to_empty_block(&mut sock).await;
+                    write_schema_block(&mut sock, &[("n", "UInt64"), ("_json", "String")]).await;
+                    read_to_empty_block(&mut sock).await;
+                    if answers {
+                        write_end_of_stream(&mut sock).await;
+                    }
+                    held.push(sock);
+                }
+                std::future::pending::<()>().await;
+            });
+            let (schema, row) = rows();
+            let client = TcpClient::new(addr);
+            // Built before the clones, which share only a pool that exists.
+            client.pool();
+            let open = || DynamicInsert::tcp(client.clone(), "db", "t", Arc::clone(&schema));
+
+            let mut insert = open();
+            insert.write_map(&row).await.expect("the row buffers");
+            let dropped = tokio::time::timeout(Duration::from_millis(250), insert.end()).await;
+            assert!(dropped.is_err(), "nothing answers the commit: {dropped:?}");
+
+            let mut insert = open();
+            let stored = async {
+                insert.write_map(&row).await?;
+                insert.end().await
+            };
+            let stored = tokio::time::timeout(Duration::from_secs(5), stored).await;
+            assert!(matches!(stored, Ok(Ok(1))), "{stored:?}");
+            server.abort();
         }
 
         /// `end` bounds the server's final answer, or 30 s without one, and an
