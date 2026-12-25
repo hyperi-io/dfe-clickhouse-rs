@@ -26,7 +26,7 @@ The features:
 | `unified` | `UnifiedClient` over both transports (implies `tcp`) |
 | `full` | All of the above |
 
-A `TcpClient` starts with a pool of 8 connections. It waits 30 s for a free one and allows 10 s to connect and handshake. A read fails after 300 s without a packet, and nothing is retried until `with_retry` gives it a `RetryPolicy`. `new_tls` trusts the operating system's roots and the webpki bundle.
+A `TcpClient` starts with a pool of 8 connections. It waits 30 s for a free one and allows 10 s to connect and handshake, and 10 s before that to load a TLS trust the first time. A read fails after 300 s without a packet, and nothing is retried until `with_retry` gives it a `RetryPolicy`. `new_tls` trusts the operating system's roots and the webpki bundle.
 
 ## Example
 

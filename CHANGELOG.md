@@ -12,6 +12,12 @@ hand. Release notes also appear on the GitHub Releases page, one per tag.
 * **http:** read Array and Map columns whole over HTTP ([2218d4c](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/2218d4c040d8585d14003da0094935cea471200e))
 * **tls:** load the trust store off the async runtime ([b456ba5](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/b456ba525019a79be2969b5ad665a17e94bd1031)), closes [#41](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/41)
 
+### API changes
+
+* **dynamic:** `DynamicError::EncodingError` and `DynamicError::SchemaMismatch` have a `code` field, so code that builds one adds `code: None` and a pattern that names every field adds `..`
+* **tcp:** `tcp::pool::build_pool` takes a `tls::TlsConfigSource` in place of `TcpTls`, which is gone: `TcpTls::NotConfigured` is `TlsConfigSource::default()` and `TcpTls::Resolved(config)` is `TlsConfigSource::Explicit(config)`
+* **tcp:** `TcpConnectionManager::kind` is a `ConnectKindConfig`, and `ConnectKind::TlsFailClosed` is gone, because a trust that can't be read fails the connection that needs it
+
 ## [0.1.12](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.11...v0.1.12) (2026-12-20)
 
 ### Bug Fixes
@@ -86,16 +92,7 @@ hand. Release notes also appear on the GitHub Releases page, one per tag.
 * **deps:** update Rust to v1.99.0 ([#23](https://github.com/hyperi-io/clickhouse-dfe/issues/23)) ([29935de](https://github.com/hyperi-io/clickhouse-dfe/commit/29935de5c4c821fc2c1a2cafb3bf408926842b3a))
 * move -D warnings to per-target rustflags ([#21](https://github.com/hyperi-io/clickhouse-dfe/issues/21)) ([8e3cf0e](https://github.com/hyperi-io/clickhouse-dfe/commit/8e3cf0e8574cbcb6aea9ffa3653b9a8a6caffa66)), closes [#20](https://github.com/hyperi-io/clickhouse-dfe/issues/20)
 
-# Changelog
-
-Released sections are rendered by CI at the end of a release and committed
-back. `[Unreleased]` is maintained by hand until then. Release notes also
-appear on the GitHub Releases page, one per tag.
-
-The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-
-## [Unreleased]
+## 0.1.0
 
 ### Added
 
