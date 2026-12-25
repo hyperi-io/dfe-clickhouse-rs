@@ -1,6 +1,6 @@
 # Contributing
 
-This guide covers this repository, which is licensed Apache-2.0 or MIT as its LICENSE file says.
+This guide covers this repository, which is licensed Apache-2.0 as its LICENSE file says.
 
 ## Issues
 
@@ -74,7 +74,7 @@ semantic-release sets the version from the commit messages, so never edit a vers
 
 ### What this is
 
-Extensions to the official ClickHouse Rust client, in a separate crate that depends on the published `clickhouse` release. It adds a native TCP transport, runtime-schema inserts, and one client dispatching over either. Not a fork, not a rewrite, not a chart, not a schema tool. The SQL it writes itself is its INSERTs, the `system.columns` read, `SELECT 1` and `KILL QUERY`, so it creates no database, table, view, role or Kafka topic. [docs/architecture.md](docs/architecture.md) is the design.
+Extensions to the official ClickHouse Rust client, in a separate crate that depends on the published `clickhouse` release. It adds a native TCP transport, runtime-schema inserts, and one client dispatching over either. Not a fork, not a rewrite, not a chart, not a schema tool. The SQL it writes itself is its INSERTs, the read of `system.columns` and `system.tables`, `SELECT 1` and `KILL QUERY`, so it creates no database, table, view, role or Kafka topic. [docs/architecture.md](docs/architecture.md) is the design.
 
 ### Where things live
 

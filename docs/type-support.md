@@ -29,7 +29,7 @@ works until an enclosing type writes its data first, so
 
 `Ring`, `LineString`, `Polygon`, `MultiLineString` and `MultiPolygon` read and insert as the arrays of `Point` they are on the wire.
 
-Reads reject `AggregateFunction`, a named `Tuple` such as `Tuple(a UInt8, b String)`, and the `Interval` types by name. They reject a `Nested` column as well, which the server keeps under `flatten_nested = 0`. Under the default `flatten_nested = 1` it splits a `Nested` column into one `Array` per field, and those read. A runtime-schema insert rejects `Tuple`, `Variant`, `Dynamic`, `BFloat16`, `Time` and `Time64`.
+Reads reject `AggregateFunction`, a named `Tuple` such as `Tuple(a UInt8, b String)`, and the `Interval` types by name. They reject a `Nested` column as well, which the server keeps under `flatten_nested = 0`. Under the default `flatten_nested = 1` it splits a `Nested` column into one `Array` per field, and those read. A runtime-schema insert rejects `Tuple`, `Variant`, `Dynamic`, `BFloat16`, `Time`, `Time64` and `AggregateFunction`.
 
 ## Semi-structured
 

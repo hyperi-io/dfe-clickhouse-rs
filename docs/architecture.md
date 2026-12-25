@@ -75,7 +75,7 @@ Each feature, its module and what it owns:
 - `zstd`, no module: forwards upstream's zstd compression for HTTP.
 - `tcp`, `src/tcp/` and `src/worker.rs`: connect, handshake, connection actor, pool, retry, protocol, query, reader, writer.
 - `tls`, `src/tls.rs`: rustls trust for the TCP transport.
-- `dynamic`, `src/dynamic/`: the `system.columns` schema cache, the per-type encoder, `DynamicInsert`.
+- `dynamic`, `src/dynamic/`: the schema cache read from `system.columns` and `system.tables`, the per-type encoder, `DynamicInsert`.
 - `unified`, `src/unified.rs`: `UnifiedClient`, `Columns`, `Transport`.
 - The Native wire codec in `src/native/` has no feature and is compiled unconditionally.
 
