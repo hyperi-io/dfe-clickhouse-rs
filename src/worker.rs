@@ -5,15 +5,11 @@
 //! `crate::tcp::connection_actor`.
 
 use std::future::Future;
-use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
 
 use tracing::{Instrument, Span, debug, trace};
-
-/// The most a shutdown spends on the commands already queued, so a silent peer cannot hold it open.
-const DRAIN_LIMIT: Duration = Duration::from_secs(5);
 
 /// A long-running command-driven background task. Futures must be
 /// `Send`; the runner is spawned on the multi-threaded tokio runtime.
@@ -28,9 +24,9 @@ pub(crate) trait CommandWorker: Send + 'static {
     /// the worker.
     fn handle(&mut self, cmd: Self::Command) -> impl Future<Output = ()> + Send + '_;
 
-    /// Whether nobody waits for this command's reply any more. The
-    /// shutdown drain stops at the first one.
-    fn is_abandoned(cmd: &Self::Command) -> bool;
+    /// Answer a command that shutdown leaves queued and never starts, so
+    /// its caller knows it did not run.
+    fn refuse(cmd: Self::Command);
 
     /// Final-cleanup hook before the task exits. Not called on
     /// panic.
@@ -44,9 +40,8 @@ pub(crate) trait CommandWorker: Send + 'static {
 }
 
 /// Owns a spawned worker task. Drop triggers implicit graceful
-/// shutdown (drain + [`CommandWorker::on_shutdown`] + exit). The drain
-/// handles the commands already queued, up to the first abandoned one, unless
-/// one in flight was interrupted.
+/// shutdown ([`CommandWorker::refuse`] for what is queued,
+/// [`CommandWorker::on_shutdown`], exit).
 /// [`WorkerControl::shutdown`] does the same explicitly and waits for
 /// the [`JoinHandle`].
 #[must_use = "dropping triggers shutdown without awaiting the task; \
@@ -199,7 +194,6 @@ async fn run<W: CommandWorker>(
     let name = W::name();
     debug!(target: "clickhouse::worker", worker = name, "started");
 
-    let mut interrupted = false;
     loop {
         let next = tokio::select! {
             biased;
@@ -222,30 +216,18 @@ async fn run<W: CommandWorker>(
             biased;
             _ = &mut shutdown_rx => {
                 debug!(target: "clickhouse::worker", worker = name, "shutdown interrupted a command");
-                interrupted = true;
                 break;
             }
             () = worker.handle(cmd).instrument(caller_span) => {}
         }
     }
 
-    // A late send fails from here on. An interrupted command leaves the worker's
-    // state part-way through, so what queued behind it is not run.
+    // A late send fails from here on. What is queued is refused, not run: a
+    // query or INSERT cut off by the shutdown could commit behind a caller
+    // that sends it again.
     rx.close();
-    if !interrupted {
-        let drain = async {
-            while let Some((cmd, caller_span)) = rx.recv().await {
-                // Its caller has given up, and an INSERT finished without one
-                // of its blocks would commit short.
-                if W::is_abandoned(&cmd) {
-                    break;
-                }
-                worker.handle(cmd).instrument(caller_span).await;
-            }
-        };
-        if tokio::time::timeout(DRAIN_LIMIT, drain).await.is_err() {
-            debug!(target: "clickhouse::worker", worker = name, "drain timed out");
-        }
+    while let Some((cmd, _)) = rx.recv().await {
+        W::refuse(cmd);
     }
     debug!(target: "clickhouse::worker", worker = name, "running on_shutdown");
     worker.on_shutdown().await;
@@ -258,6 +240,9 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::{Notify, oneshot};
+
+    /// What the counter answers a command it never ran.
+    const REFUSED: u64 = u64::MAX;
 
     /// Toy worker: a counter with increment/get/wait-for-shutdown.
     struct Counter {
@@ -287,8 +272,10 @@ mod tests {
             std::future::ready(())
         }
 
-        fn is_abandoned(cmd: &CounterCmd) -> bool {
-            matches!(cmd, CounterCmd::Get(reply) if reply.is_closed())
+        fn refuse(cmd: CounterCmd) {
+            if let CounterCmd::Get(reply) = cmd {
+                let _ = reply.send(REFUSED);
+            }
         }
 
         fn on_shutdown(&mut self) -> impl Future<Output = ()> + Send + '_ {
@@ -422,9 +409,7 @@ mod tests {
         struct Stuck(Arc<Notify>, Arc<Notify>);
         impl CommandWorker for Stuck {
             type Command = ();
-            fn is_abandoned((): &()) -> bool {
-                false
-            }
+            fn refuse((): ()) {}
             fn name() -> &'static str {
                 "stuck"
             }
@@ -454,7 +439,7 @@ mod tests {
 
     // Current-thread runtime: the worker has not run when the shutdown is signalled.
     #[tokio::test]
-    async fn shutdown_handles_queued_commands_up_to_an_abandoned_one() {
+    async fn shutdown_refuses_the_commands_still_queued() {
         let control = spawn(
             Counter {
                 n: 0,
@@ -463,54 +448,12 @@ mod tests {
             8,
         );
         let handle = control.handle();
-        handle.send(CounterCmd::Inc).await.unwrap();
-        handle.send(CounterCmd::Inc).await.unwrap();
         let (tx, rx) = oneshot::channel();
         handle.send(CounterCmd::Get(tx)).await.unwrap();
-        let (abandoned, _) = oneshot::channel();
-        handle.send(CounterCmd::Get(abandoned)).await.unwrap();
-        let (behind, unanswered) = oneshot::channel();
-        handle.send(CounterCmd::Get(behind)).await.unwrap();
 
         control.shutdown().await.unwrap();
 
-        assert_eq!(rx.await.expect("a queued command is answered"), 2);
-        unanswered
-            .await
-            .expect_err("nothing runs behind an abandoned command");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_queued_command_that_never_finishes_does_not_hold_shutdown_open() {
-        struct Stuck(Arc<Notify>);
-        impl CommandWorker for Stuck {
-            type Command = ();
-            fn is_abandoned((): &()) -> bool {
-                false
-            }
-            fn name() -> &'static str {
-                "stuck-queued"
-            }
-            async fn handle(&mut self, (): ()) {
-                std::future::pending::<()>().await;
-            }
-            fn on_shutdown(&mut self) -> impl Future<Output = ()> + Send + '_ {
-                let fired = Arc::clone(&self.0);
-                async move { fired.notify_one() }
-            }
-        }
-
-        let shut = Arc::new(Notify::new());
-        let control = spawn(Stuck(Arc::clone(&shut)), 1);
-        control.handle().send(()).await.unwrap();
-
-        tokio::time::timeout(DRAIN_LIMIT * 2, control.shutdown())
-            .await
-            .expect("shutdown is bounded by the drain limit")
-            .unwrap();
-        tokio::time::timeout(Duration::from_millis(10), shut.notified())
-            .await
-            .expect("on_shutdown runs after the drain");
+        assert_eq!(rx.await.expect("a queued command is answered"), REFUSED);
     }
 
     // Paused time: the sleep below completes only once the worker has run.
@@ -521,9 +464,7 @@ mod tests {
         struct Panicky;
         impl CommandWorker for Panicky {
             type Command = ();
-            fn is_abandoned((): &()) -> bool {
-                false
-            }
+            fn refuse((): ()) {}
             fn name() -> &'static str {
                 "panicky"
             }

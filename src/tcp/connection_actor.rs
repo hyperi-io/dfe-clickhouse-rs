@@ -1186,15 +1186,8 @@ impl CommandWorker for ConnectionActor {
         "clickhouse.tcp-connection"
     }
 
-    fn is_abandoned(cmd: &Self::Command) -> bool {
-        match cmd {
-            ConnectionCmd::Ping { reply }
-            | ConnectionCmd::ExecuteQuery { reply, .. }
-            | ConnectionCmd::SendInsertBlock { reply, .. }
-            | ConnectionCmd::FinishInsert { reply } => reply.is_closed(),
-            ConnectionCmd::BeginInsert { reply, .. } => reply.is_closed(),
-            ConnectionCmd::ExecuteStream { issued, .. } => issued.is_closed(),
-        }
+    fn refuse(cmd: Self::Command) {
+        refuse_unsent(cmd, "tcp: connection is closed; command not sent");
     }
 
     async fn handle(&mut self, cmd: Self::Command) {
@@ -1205,7 +1198,7 @@ impl CommandWorker for ConnectionActor {
             ConnectionCmd::SendInsertBlock { .. } | ConnectionCmd::FinishInsert { .. }
         );
         if self.poisoned.load(Ordering::Acquire) && !continues_insert {
-            reject_poisoned(cmd);
+            refuse_unsent(cmd, "tcp: connection is poisoned; command not sent");
             return;
         }
 
@@ -1386,8 +1379,8 @@ where
 
 /// Answer a command without touching the socket. [`Error::Transient`] because
 /// a fresh connection may succeed where this one cannot.
-fn reject_poisoned(cmd: ConnectionCmd) {
-    let refusal = || Error::Transient("tcp: connection is poisoned; command not sent".into());
+fn refuse_unsent(cmd: ConnectionCmd, why: &'static str) {
+    let refusal = || Error::Transient(why.into());
     match cmd {
         ConnectionCmd::Ping { reply }
         | ConnectionCmd::ExecuteQuery { reply, .. }
@@ -1594,6 +1587,32 @@ mod tests {
 
         // The control is already taken, so a second close is a no-op.
         second.close().await.expect("second close should be Ok");
+    }
+
+    #[tokio::test]
+    async fn closing_answers_a_queued_command_as_not_sent() {
+        use tokio::io::AsyncReadExt;
+        let (handle, mut server) = paired().await;
+        let running = handle.clone();
+        let query = tokio::spawn(async move {
+            running
+                .execute_query("q".into(), "SELECT 1".into(), Vec::new(), Vec::new())
+                .await
+        });
+        let mut buf = [0u8; 4096];
+        assert!(server.read(&mut buf).await.expect("the Query packet") > 0);
+        let queued = handle.clone();
+        let ping = tokio::spawn(async move { queued.ping().await });
+        tokio::task::yield_now().await;
+
+        handle.close().await.expect("close should succeed");
+
+        let refused = ping.await.unwrap().expect_err("the ping never ran");
+        assert!(matches!(refused, Error::Transient(_)), "{refused:?}");
+        query
+            .await
+            .unwrap()
+            .expect_err("the interrupted query reports no success");
     }
 
     /// A server that ignores Cancel must not hold the actor, and thereby
