@@ -256,12 +256,14 @@ async fn run<W: CommandWorker>(
 
     // A late send fails from here on. What is queued is refused, not run: a
     // query or INSERT cut off by the shutdown could commit behind a caller
-    // that sends it again. `recv` would wait for a sender that holds a slot
-    // and is never polled again, so `try_recv`.
+    // that sends it again. On its own task, because `recv` waits for every
+    // sender that took a slot before the close, one never polled again included.
     rx.close();
-    while let Ok((cmd, _)) = rx.try_recv() {
-        W::refuse(cmd);
-    }
+    tokio::spawn(async move {
+        while let Some((cmd, _)) = rx.recv().await {
+            W::refuse(cmd);
+        }
+    });
     debug!(target: "clickhouse::worker", worker = name, "running on_shutdown");
     worker.on_shutdown().await;
     debug!(target: "clickhouse::worker", worker = name, "exited");
@@ -510,6 +512,31 @@ mod tests {
 
         assert!(flow.is_break());
         assert_eq!(rx.await.expect("the command is answered"), REFUSED);
+    }
+
+    /// A sender on another thread can own a slot before the close and fill it
+    /// after the worker has gone.
+    #[tokio::test]
+    async fn shutdown_refuses_a_command_sent_into_a_slot_taken_before_it() {
+        let control = spawn(
+            Counter {
+                n: 0,
+                on_shutdown_fired: Arc::new(Notify::new()),
+            },
+            8,
+        );
+        let handle = control.handle();
+        let slot = handle.tx.reserve().await.unwrap();
+
+        control.shutdown().await.unwrap();
+        let (tx, rx) = oneshot::channel();
+        slot.send((CounterCmd::Get(tx), Span::none()));
+
+        let answer = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("the command is answered while its handle is open");
+        assert_eq!(answer.expect("answered, not dropped"), REFUSED);
+        drop(handle);
     }
 
     #[tokio::test(start_paused = true)]

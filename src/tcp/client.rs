@@ -238,6 +238,7 @@ impl TcpClient {
 
     /// Per-operation I/O deadline threaded into every spawned actor: the gap
     /// between packets on a read, and the whole of an INSERT block or finish
+    /// write. A dynamic insert's own `end` bound replaces it on the finish
     /// write. A timeout poisons the connection and returns
     /// [`crate::Error::TimedOut`]. Defaults to 300s, and `None` turns it off.
     #[must_use]
@@ -338,7 +339,8 @@ impl TcpClient {
     /// # Errors
     ///
     /// A pool-acquire failure, [`crate::Error::ServerException`] if the
-    /// server rejected the statement, or a transport error.
+    /// server rejected the statement, or a transport error, after which the
+    /// statement may have run.
     ///
     /// # Panics
     ///
@@ -423,7 +425,8 @@ impl TcpClient {
         value: Option<&str>,
     ) -> Result<TcpInsertSession> {
         let Some(value) = value else {
-            return client_ext::open_insert(conn, query_id, sql, &self.query_settings).await;
+            let settings = self.query_settings.to_vec();
+            return client_ext::open_insert(conn, query_id, sql, settings).await;
         };
         let mut settings: Vec<(String, String)> = self
             .query_settings
@@ -432,7 +435,7 @@ impl TcpClient {
             .cloned()
             .collect();
         settings.push((name.to_string(), value.to_string()));
-        client_ext::open_insert(conn, query_id, sql, &settings).await
+        client_ext::open_insert(conn, query_id, sql, settings).await
     }
 
     /// The value of a setting added with [`Self::with_setting`], the last one
@@ -553,40 +556,36 @@ mod tests {
             std::fs::write(fifo, include_str!("../testdata/test_ca.pem"))
         });
 
-        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
-        let client = TcpClient::new_tls(refusing, "localhost")
+        let (_held, refusing) = crate::tcp::mock::refusing();
+        let client = TcpClient::new_tls(refusing.to_string(), "localhost")
             .with_tls_trust(crate::tls::TlsTrust {
                 extra_roots: vec![ca.clone()],
                 exclusive: true,
                 ..crate::tls::TlsTrust::default()
             })
             .with_pool_create_timeout(Some(Duration::from_millis(200)));
-        let stalled = |e: &crate::Error| e.to_string().contains("did not load within");
+        let refused = |e: &crate::Error| {
+            matches!(e, crate::Error::Other(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused))
+        };
 
         let err = client.ping().await.expect_err("the read is stalled");
-        assert!(stalled(&err) && err.is_retriable(), "{err:?}");
+        assert!(
+            matches!(err, crate::Error::Connect(_)) && err.is_retriable(),
+            "{err:?}"
+        );
 
         answer.send(()).unwrap();
         writer.join().unwrap().unwrap();
         // Gone, so a connection that started a read of its own would fail on it.
         std::fs::remove_file(&ca).unwrap();
-        let dialled = async {
-            loop {
-                let err = client.ping().await.expect_err("nothing listens there");
-                if !stalled(&err) {
-                    break err;
-                }
-            }
-        };
-        let err = tokio::time::timeout(Duration::from_secs(10), dialled)
+        // Dialled only once the trust has loaded.
+        let dialled =
+            async { while !refused(&client.ping().await.expect_err("nothing listens there")) {} };
+        tokio::time::timeout(Duration::from_secs(10), dialled)
             .await
-            .expect("the read finishes");
-        assert!(
-            !err.to_string().contains("tls:") && crate::tcp::retry::is_retriable_transport(&err),
-            "the trust loaded and the endpoint was dialled, got: {err}"
-        );
+            .expect("the read finishes and the endpoint is dialled");
     }
 
     /// `(addr, server_name, name every endpoint is held to)`: the address's own

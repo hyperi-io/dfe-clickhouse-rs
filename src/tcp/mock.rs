@@ -9,12 +9,23 @@
 //! Server halves of the native protocol, scripted over a loopback
 //! `TcpStream`. Test-only -- no ClickHouse server is involved.
 
+use std::net::SocketAddr;
+
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 use crate::native::io::{ClickHouseRead, ClickHouseWrite};
 use crate::tcp::protocol::{ClientPacketId, DBMS_TCP_PROTOCOL_VERSION, ServerPacketId};
 use crate::tcp::writer::CLIENT_NAME;
+
+/// An address that refuses every connection while its socket is held. It is
+/// bound, so no other test can take the port, and never listens.
+pub(crate) fn refusing() -> (TcpSocket, SocketAddr) {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    (socket, addr)
+}
 
 /// Consume the client Hello (8 fields).
 ///
@@ -49,17 +60,18 @@ pub(crate) async fn refuse_one_handshake(sock: &mut TcpStream, code: i32, messag
     write_exception(sock, code, message).await;
 }
 
+/// A Data packet with no table name, default block info, and no columns or
+/// rows, as the protocol spells it.
+#[cfg(feature = "dynamic")]
+const EMPTY_BLOCK: [u8; 12] = [2, 0, 1, 0, 2, 0xff, 0xff, 0xff, 0xff, 0, 0, 0];
+
 /// Read up to and including the empty block that ends a Query packet, or the
-/// rows of an INSERT.
+/// rows of an INSERT. The client must send nothing after it unprompted.
 #[cfg(feature = "dynamic")]
 pub(crate) async fn read_to_empty_block(sock: &mut TcpStream) {
     use tokio::io::AsyncReadExt;
-    let mut empty = Vec::new();
-    crate::tcp::writer::send_empty_block(&mut empty, DBMS_TCP_PROTOCOL_VERSION)
-        .await
-        .unwrap();
     let mut read = Vec::new();
-    while !read.ends_with(&empty) {
+    while !read.ends_with(&EMPTY_BLOCK) {
         assert!(
             sock.read_buf(&mut read).await.unwrap() > 0,
             "the client hung up"

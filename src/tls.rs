@@ -71,7 +71,9 @@ impl Default for TlsTrust {
 pub enum TlsConfigSource {
     /// A config the caller built; used as-is, nothing here inspects it.
     Explicit(Arc<rustls::ClientConfig>),
-    /// A trust description, resolved to a config by the first connection.
+    /// A trust description, resolved to a config by the first connection. It
+    /// takes rustls' default protocol versions and cipher suites, so a stricter
+    /// profile such as CNSA 2.0 needs an [`Explicit`][Self::Explicit] config.
     Trust(TlsTrust),
 }
 
@@ -94,9 +96,14 @@ pub(crate) struct SharedTls {
 
 impl SharedTls {
     pub(crate) fn new(source: TlsConfigSource) -> Self {
+        let ready = match &source {
+            TlsConfigSource::Explicit(config) => Some(Arc::clone(config)),
+            TlsConfigSource::Trust(_) => None,
+        };
         Self {
             source,
-            ..Self::default()
+            resolved: OnceCell::new_with(ready),
+            loading: Mutex::default(),
         }
     }
 
@@ -187,6 +194,9 @@ fn build_root_store(trust: &TlsTrust) -> Result<RootCertStore> {
             // Best-effort: an OS store that yields nothing is not fatal here,
             // because the empty-store check below is the fail-closed gate.
             let result = rustls_native_certs::load_native_certs();
+            for error in &result.errors {
+                tracing::warn!(target: "clickhouse::tls", %error, "reading the OS trust store");
+            }
             let _ = store.add_parsable_certificates(result.certs);
         }
         if trust.webpki_roots {
@@ -250,6 +260,7 @@ pub fn build_client_config(src: &TlsConfigSource) -> Result<Arc<rustls::ClientCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::Poll;
 
     // A syntactically valid self-signed cert (parses as a cert; never
     // verified here -- these tests check store assembly, not chains, so
@@ -415,16 +426,25 @@ mod tests {
         assert!(Arc::ptr_eq(&read, &kept));
     }
 
-    /// A caller-built config is handed back as-is, not rebuilt from our rules.
-    #[test]
-    fn explicit_config_passes_through_unchanged() {
+    /// A caller-built config is handed back as-is, not rebuilt from our rules,
+    /// and with nothing to load it is there without a wait.
+    #[tokio::test]
+    async fn explicit_config_passes_through_unchanged() {
         let (_dir, path) = write_tmp("explicit.pem", TEST_CA_PEM);
         let mut roots = RootCertStore::empty();
         add_pem_file_certs(&mut roots, &path).unwrap();
         let built = build_config_with_roots(roots).unwrap();
 
-        let out = build_client_config(&TlsConfigSource::Explicit(built.clone())).unwrap();
+        let source = TlsConfigSource::Explicit(built.clone());
+        let out = build_client_config(&source).unwrap();
+        let shared = SharedTls::new(source);
+        let mut config = std::pin::pin!(shared.config(None));
+        let polled = std::future::poll_fn(|cx| Poll::Ready(config.as_mut().poll(cx))).await;
 
         assert!(Arc::ptr_eq(&built, &out));
+        let Poll::Ready(Ok(shared)) = polled else {
+            panic!("a config with nothing to load is ready at once, got {polled:?}")
+        };
+        assert!(Arc::ptr_eq(&built, &shared));
     }
 }

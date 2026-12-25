@@ -525,6 +525,8 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             sock.write_all(b"0\r\n\r\n").await.unwrap();
+            // Closed with request bytes unread it would reset the connection.
+            let _ = sock.read_to_end(&mut Vec::new()).await;
         });
         url
     }

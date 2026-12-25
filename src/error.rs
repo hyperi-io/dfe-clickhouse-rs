@@ -170,6 +170,11 @@ impl Error {
     /// typed over TCP or as the `Code: N` head of an HTTP [`Error::BadResponse`],
     /// and the dynamic-insert failures that clear once the schema is re-read.
     ///
+    /// A retry can repeat a write that landed. A timeout or a broken connection
+    /// loses the server's answer, and the codes 319 and 416 say the server
+    /// doesn't know either. Where a second copy matters, insert with
+    /// `insert_deduplication_token` into a table that deduplicates.
+    ///
     /// Returns `false` for everything else, including unknown server codes:
     /// a caller wanting a more aggressive retry should match on the variant.
     /// The code table is [`is_retriable_code`][Self::is_retriable_code].

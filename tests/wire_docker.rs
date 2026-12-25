@@ -76,12 +76,12 @@ fn docker_endpoint_exists() -> bool {
         )
 }
 
-/// Gate every test on a container runtime: a missing endpoint fails under
-/// `$CI`, so the suite cannot go missing there, and skips with a message
-/// anywhere else.
+/// Gate every test on a server the environment names or a container runtime:
+/// with neither it fails under `$CI`, so the suite cannot go missing there,
+/// and skips with a message anywhere else.
 macro_rules! require_docker {
     () => {
-        if !docker_endpoint_exists() {
+        if std::env::var_os("DFE_CH_WIRE_NATIVE_PORT").is_none() && !docker_endpoint_exists() {
             assert!(
                 std::env::var_os("CI").is_none(),
                 "CI runs the wire suite: no Docker endpoint (DOCKER_HOST unset, no socket)"
@@ -211,9 +211,11 @@ async fn server() -> Server {
     let native_port = container.get_host_port_ipv4(9000).await.unwrap();
     let http_port = container.get_host_port_ipv4(8123).await.unwrap();
     let secure_port = container.get_host_port_ipv4(9440).await.unwrap();
+    // Not always this host: `DOCKER_HOST` can name another.
+    let host = container.get_host().await.unwrap().to_string();
     let server = Server {
         container: Some(container),
-        host: "127.0.0.1".into(),
+        host,
         native_port,
         http_port,
         secure_port,
@@ -237,14 +239,14 @@ impl Server {
         )
     }
 
-    /// [`Self::http`] with the compression a default build uses, which
-    /// upstream's `test-util` feature turns off.
-    #[cfg(feature = "lz4")]
-    fn http_lz4(&self) -> UnifiedClient {
+    /// [`Self::http`] with a codec, which upstream's `test-util` feature turns
+    /// off.
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
+    fn http_with(&self, codec: clickhouse::Compression) -> UnifiedClient {
         UnifiedClient::Http(
             Client::default()
                 .with_url(format!("http://{}:{}", self.host, self.http_port))
-                .with_compression(clickhouse::Compression::Lz4),
+                .with_compression(codec),
         )
     }
 
@@ -443,7 +445,15 @@ async fn every_type_decodes_identically_on_both_transports() {
     let over_http = [
         ("http", http),
         #[cfg(feature = "lz4")]
-        ("http with LZ4", server.http_lz4()),
+        (
+            "http with LZ4",
+            server.http_with(clickhouse::Compression::Lz4),
+        ),
+        #[cfg(feature = "zstd")]
+        (
+            "http with zstd",
+            server.http_with(clickhouse::Compression::zstd()),
+        ),
     ];
     for sql in [
         "SELECT [(number, '')] AS c FROM numbers(10000)",
@@ -2722,7 +2732,8 @@ async fn write_n_d(
 /// A defaulted column takes the row's value where the row carries one and the
 /// server's default where it does not, whichever shape the first row has. Over
 /// HTTP the batch is one INSERT per set of defaulted columns its rows carry,
-/// not one per change of set: three alternating rows are two INSERTs.
+/// not one per change of set: three alternating rows are two INSERTs, and three
+/// over TCP, which holds one open.
 #[tokio::test]
 async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     const ORDERS: [&[Option<&str>]; 2] = [
@@ -2750,11 +2761,22 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
         ("http", server.http()),
         ("httpoff", http_defaults_off),
         #[cfg(feature = "lz4")]
-        ("httplz4", server.http_lz4()),
+        ("httplz4", server.http_with(clickhouse::Compression::Lz4)),
     ];
 
+    // An environment-named server's log still holds the last run's INSERTs.
+    let began = tcp
+        .fetch_columns("SELECT toUnixTimestamp64Micro(now64(6)) AS t")
+        .await
+        .and_then(|c| c.get::<i64>("t"))
+        .unwrap()[0];
+    let clients: Vec<_> = over_http
+        .into_iter()
+        .chain([("tcp", tcp.clone())])
+        .collect();
+
     let mut failures = Vec::new();
-    for (name, client) in over_http.iter().chain(&[("tcp", tcp.clone())]) {
+    for (name, client) in &clients {
         for (i, rows) in ORDERS.iter().enumerate() {
             let table = format!("defaults_{name}_{i}");
             tcp.execute(&format!(
@@ -2779,20 +2801,22 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     }
 
     tcp.execute("SYSTEM FLUSH LOGS").await.unwrap();
-    for (name, i) in over_http
+    for (name, i) in clients
         .iter()
-        .flat_map(|(name, _)| (0..ORDERS.len()).map(move |i| (name, i)))
+        .flat_map(|(name, _)| (0..ORDERS.len()).map(move |i| (*name, i)))
     {
+        let want = if name == "tcp" { 3 } else { 2 };
         let inserts = tcp
             .fetch_columns(&format!(
                 "SELECT count() AS c FROM system.query_log WHERE type = 'QueryFinish' \
+                 AND query_start_time_microseconds >= fromUnixTimestamp64Micro({began}) \
                  AND query LIKE 'INSERT INTO `wire`.`defaults_{name}_{i}`%'"
             ))
             .await
             .and_then(|c| c.get::<u64>("c"));
-        if !inserts.as_ref().is_ok_and(|c| *c == [2]) {
+        if !inserts.as_ref().is_ok_and(|c| *c == [want]) {
             failures.push(format!(
-                "{name} order {i}: INSERT count {inserts:?}, wanted 2"
+                "{name} order {i}: INSERT count {inserts:?}, wanted {want}"
             ));
         }
     }
@@ -2865,21 +2889,16 @@ async fn an_http_dynamic_insert_streams_before_it_ends() {
     assert_eq!(stored.unwrap(), [u64::from(ROWS)]);
 }
 
-/// A schema read hands the server the table name as a parameter, so names
-/// carrying a quote, a backslash, a tab, a newline or a CR find their own table over
-/// HTTP and TCP, and a name that is no table reads as an empty schema, not a
-/// server error. The table's and the column's comments come back as written.
+/// A schema read hands the server the table name as a parameter, so a name
+/// `sql::identifier` had to escape finds its own table over HTTP and TCP, and
+/// a name that is no table reads as an empty schema, not a server error. The
+/// comments come back as written, empty where there is none, and a byte that is
+/// not UTF-8 is replaced rather than failing the read.
 #[tokio::test]
 async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
     use dfe_clickhouse::dynamic::{DynamicError, fetch_dynamic_schema, fetch_dynamic_schema_tcp};
+    use dfe_clickhouse::sql;
 
-    // The table name, then the same name spelled in backquoted SQL.
-    const NAMES: [(&str, &str); 4] = [
-        (r"it's\a", r"it\'s\\a"),
-        ("tab\there", r"tab\there"),
-        ("line\nbreak", r"line\nbreak"),
-        ("cr\rhere", r"cr\rhere"),
-    ];
     const TABLE_COMMENT: &str = "the table's `comment`\twith a \\ in it";
     const COLUMN_COMMENT: &str = "@renamed('from\\to')\n";
 
@@ -2892,13 +2911,38 @@ async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
         .unwrap();
     let (http_client, tcp_client) = (http.as_http().unwrap(), tcp.as_tcp().unwrap());
 
+    let on_column = format!("COMMENT {}", sql::string(COLUMN_COMMENT));
+    let on_table = format!("COMMENT {}", sql::string(TABLE_COMMENT));
+    // (table, column's COMMENT clause, table's, comments read back)
+    let commented = |name| {
+        (
+            name,
+            &*on_column,
+            &*on_table,
+            (COLUMN_COMMENT, TABLE_COMMENT),
+        )
+    };
+    let tables = [
+        commented(r"it's\a"),
+        commented("back`tick"),
+        commented("tab\there"),
+        commented("line\nbreak"),
+        commented("cr\rhere"),
+        ("bare", "", "", ("", "")),
+        (
+            "latin_1",
+            r"COMMENT 'caf\xE9'",
+            r"COMMENT '\xFFt'",
+            ("caf\u{fffd}", "\u{fffd}t"),
+        ),
+    ];
+
     let mut failures = Vec::new();
-    for (name, sql_name) in NAMES {
+    for (name, on_column, on_table, (column, table)) in tables {
         tcp.execute(&format!(
-            "CREATE OR REPLACE TABLE wire.`{sql_name}` (n UInt32, s String COMMENT {column}) \
-             ENGINE = MergeTree ORDER BY n COMMENT {table}",
-            column = dfe_clickhouse::sql::string(COLUMN_COMMENT),
-            table = dfe_clickhouse::sql::string(TABLE_COMMENT),
+            "CREATE OR REPLACE TABLE wire.{} (n UInt32, s String {on_column}) \
+             ENGINE = MergeTree ORDER BY n {on_table}",
+            sql::identifier(name),
         ))
         .await
         .unwrap();
@@ -2909,7 +2953,7 @@ async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
                 for schema in [h, t] {
                     let of = |column| schema.column(column).map(|c| c.comment.as_str());
                     if (schema.comment.as_str(), of("n"), of("s"))
-                        != (TABLE_COMMENT, Some(""), Some(COLUMN_COMMENT))
+                        != (table, Some(""), Some(column))
                     {
                         failures.push(format!("{name:?}: wrong comments: {schema:?}"));
                     }
@@ -2961,7 +3005,7 @@ async fn a_transient_server_rejection_is_retriable_on_both_transports() {
             continue;
         }
         match write_n_d(client, &table, &[Some("second")]).await {
-            Err(e) if e.is_retriable() && e.to_string().contains("252") => {}
+            Err(e) if e.is_retriable() && e.server_code() == Some(252) => {}
             other => failures.push(format!("{name} second insert: {other:?}")),
         }
     }
@@ -3043,9 +3087,9 @@ async fn a_changed_column_type_is_refused_as_drift_never_stored() {
             tcp.execute(&ddl(changed)).await.unwrap();
 
             match write_n_v(client, &table, &cache, 1, value.clone()).await {
-                Err(e @ DynamicError::SchemaMismatch { .. }) => {
-                    assert!(e.is_retriable(), "{name} {case}: {e}");
-                }
+                // Over TCP the client refuses it before the server can.
+                Err(e @ DynamicError::SchemaMismatch { .. })
+                    if e.is_retriable() && e.server_code() == (name == "http").then_some(117) => {}
                 other => failures.push(format!("{name} {case}: stale insert: {other:?}")),
             }
             if cache.get(&format!("wire.{table}")).is_some() {

@@ -180,9 +180,11 @@ impl TcpInsertSession {
     ///
     /// # Errors
     ///
-    /// [`Error::ServerException`] if the server rejected an earlier
-    /// block (full-duplex detection), or an I/O error from the writer. After
-    /// any error but a server exception the rows sent so far may be stored,
+    /// [`Error::Custom`] if the block is over the 512 MiB cap, which sends
+    /// nothing and leaves the session open for a smaller one,
+    /// [`Error::ServerException`] if the server rejected an earlier block
+    /// (full-duplex detection), [`Error::TimedOut`] past the read timeout, or
+    /// an I/O error. After the last two the rows sent so far may be stored,
     /// this block's included.
     pub async fn send_block(
         &self,
@@ -190,14 +192,10 @@ impl TcpInsertSession {
         num_columns: u64,
         num_rows: u64,
     ) -> Result<()> {
-        let result = self
-            .handle
+        // The connection poisons itself where the failure broke it.
+        self.handle
             .send_insert_block(column_bytes, num_columns, num_rows)
-            .await;
-        if let Err(ref e) = result {
-            poison_unless_server_rejected(&self.handle, e);
-        }
-        result
+            .await
     }
 
     /// Terminate the INSERT session and return the connection to the
@@ -206,11 +204,13 @@ impl TcpInsertSession {
     /// # Errors
     ///
     /// [`Error::ServerException`] if the server rejected the INSERT on
-    /// commit, or an I/O error, which a server that has not answered in 30 s
-    /// is too.
+    /// commit, [`Error::TimedOut`] if it did not take the end of the rows
+    /// within the read timeout, or an I/O error, which a server that has not
+    /// answered 30 s later is too.
     ///
     /// After any error but a server exception the outcome is unknown: the
-    /// server may have stored every row and its answer never arrived. Such an
+    /// server may have stored every row and its answer never arrived. Under
+    /// the codes 319 and 416 the server doesn't know either. Such an
     /// error can be [retriable][Error::is_retriable], and sending the rows
     /// again can store them twice. Where that matters, set
     /// `insert_deduplication_token` on a table that deduplicates inserts.
@@ -218,8 +218,8 @@ impl TcpInsertSession {
         self.finish_within(None).await
     }
 
-    /// [`Self::finish`] waiting `limit` for the server's answer, past which it
-    /// fails with [`Error::TimedOut`].
+    /// [`Self::finish`] with `limit` on the whole of it, past which it fails
+    /// with [`Error::TimedOut`].
     pub(crate) async fn finish_within(mut self, limit: Option<Duration>) -> Result<()> {
         let result = self.handle.finish_insert_within(limit).await;
         if let Err(ref e) = result {
@@ -276,7 +276,7 @@ pub async fn insert_native_via_pool(
     settings: &[(String, String)],
 ) -> Result<TcpInsertSession> {
     let conn = pool.get().await.map_err(map_pool_error)?;
-    open_insert(conn, query_id, sql, settings).await
+    open_insert(conn, query_id, sql, settings.to_vec()).await
 }
 
 /// [`insert_native_via_pool`] on a connection the caller holds.
@@ -284,15 +284,10 @@ pub(crate) async fn open_insert(
     conn: Object<TcpConnectionManager>,
     query_id: &str,
     sql: &str,
-    settings: &[(String, String)],
+    settings: Vec<(String, String)>,
 ) -> Result<TcpInsertSession> {
     let server_columns = match conn
-        .begin_insert(
-            query_id.to_string(),
-            sql.to_string(),
-            settings.to_vec(),
-            Vec::new(),
-        )
+        .begin_insert(query_id.to_string(), sql.to_string(), settings, Vec::new())
         .await
     {
         Ok(cols) => cols,
@@ -386,11 +381,8 @@ mod tests {
     /// arrives as `Custom` would be treated as terminal.
     #[tokio::test]
     async fn insert_native_pool_error_stays_typed() {
-        // A listener bound then dropped frees its port, so connects to
-        // it are refused rather than hanging.
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = crate::tcp::mock::refusing();
+        let refusing = refusing.to_string();
 
         let pool = pool_of(refusing, 1);
         // `TcpInsertSession` is not `Debug`, so match rather than

@@ -428,7 +428,8 @@ pub struct PoolConfig {
     /// The read timer resets on each packet, so it bounds the gap BETWEEN
     /// packets, not total query time -- a long streaming SELECT that keeps
     /// delivering blocks never trips it. A block write is bounded as a
-    /// whole, so size the timeout for the largest block. Defaults to 300s,
+    /// whole, so size the timeout for the largest block. A dynamic insert's
+    /// own `end` bound replaces it on the finish write. Defaults to 300s,
     /// and `None` leaves I/O bounded only by caller-side cancellation.
     pub read_timeout: Option<Duration>,
 }
@@ -900,7 +901,7 @@ mod tests {
     // the real manager (not via the pool); the server side of the
     // handshake is scripted in `crate::tcp::mock`.
     use crate::tcp::connect::ConnectKind;
-    use crate::tcp::mock::serve_one_handshake;
+    use crate::tcp::mock::{refusing, serve_one_handshake};
     use deadpool::managed::Manager as _;
 
     /// Bind a loopback listener and spawn a task that accepts up to
@@ -970,16 +971,12 @@ mod tests {
         );
     }
 
-    /// A refusing endpoint (a bound-then-immediately-dropped listener,
-    /// so connects are refused) must be skipped within a single
-    /// `create` pass, connecting to the next accepting endpoint.
+    /// A refusing endpoint must be skipped within a single `create` pass,
+    /// connecting to the next accepting endpoint.
     #[tokio::test]
     async fn create_fails_over_to_next_endpoint() {
-        // A listener bound then dropped frees its port; connects to it
-        // are refused (ECONNREFUSED) rather than hanging.
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = refusing();
+        let refusing = refusing.to_string();
 
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let accepting = spawn_mock_endpoint(1, 1, Arc::clone(&order)).await;
@@ -1004,9 +1001,7 @@ mod tests {
     /// and an empty resolution names the endpoint.
     #[tokio::test]
     async fn an_endpoint_walks_every_address_it_resolves_to() {
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap();
-        drop(dead);
+        let (_held, refusing) = refusing();
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let accepting: std::net::SocketAddr = spawn_mock_endpoint(1, 1, Arc::clone(&order))
             .await
@@ -1195,18 +1190,34 @@ mod tests {
         assert!(err.to_string().contains("no endpoints configured"), "{err}");
     }
 
+    /// Fail closed: a build without the `tls` feature refuses a connection that
+    /// asks for TLS, and never dials it in plain text.
+    #[cfg(not(feature = "tls"))]
+    #[tokio::test]
+    async fn tls_without_the_feature_never_connects() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepting = spawn_mock_endpoint(0, 1, Arc::clone(&order)).await;
+        let mut mgr = manager_over(vec![accepting]);
+        mgr.kind = ConnectKindConfig::Tls { server_name: None };
+
+        let Err(err) = mgr.create().await else {
+            panic!("TLS was asked for and this build has none")
+        };
+
+        assert!(
+            matches!(&err, Error::Custom(why) if why.contains("`tls` feature")),
+            "{err:?}"
+        );
+        assert!(order.lock().unwrap().is_empty(), "the endpoint was dialled");
+    }
+
     /// When every endpoint refuses, a single `create` pass tries them
     /// all and surfaces a typed connect error -- it does not hang or
     /// panic.
     #[tokio::test]
     async fn create_surfaces_error_when_all_endpoints_refuse() {
-        let mut refusing = Vec::new();
-        for _ in 0..2 {
-            let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            refusing.push(dead.local_addr().unwrap().to_string());
-            drop(dead);
-        }
-        let mgr = manager_over(refusing);
+        let held = [refusing(), refusing()];
+        let mgr = manager_over(held.iter().map(|(_, addr)| addr.to_string()).collect());
         // let-else, not `expect_err`: `ConnectionHandle` is not `Debug`.
         let Err(err) = mgr.create().await else {
             panic!("all endpoints refuse; create must not connect")
@@ -1227,9 +1238,8 @@ mod tests {
     async fn an_unreadable_ca_file_refuses_to_connect_until_it_is_there() {
         let dir = tempfile::tempdir().unwrap();
         let ca = dir.path().join("ca.pem");
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = refusing();
+        let refusing = refusing.to_string();
         let pool = build_pool(
             vec![refusing],
             ConnectKindConfig::Tls { server_name: None },
@@ -1411,9 +1421,8 @@ mod tests {
     #[tokio::test]
     async fn create_reports_the_endpoint_that_answered() {
         let (answering, config, server) = untrusted_tls_endpoint().await;
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = refusing();
+        let refusing = refusing.to_string();
 
         let mut wrong = Vec::new();
         for endpoints in [
