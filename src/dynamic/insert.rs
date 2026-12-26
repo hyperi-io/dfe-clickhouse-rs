@@ -50,7 +50,7 @@ use serde_json::{Map, Value};
 use clickhouse::Client;
 use clickhouse::insert_formatted::InsertFormatted;
 
-use super::encode::{ColumnDef, DynamicRow};
+use super::encode::{ColumnDef, DynamicRow, enc_err};
 use super::error::DynamicError;
 #[cfg(feature = "tcp")]
 use super::schema::within;
@@ -262,8 +262,8 @@ struct Active {
 /// Dynamic insert for a single table.
 ///
 /// Encodes runtime-shaped `Map<String, Value>` rows to ClickHouse using a
-/// schema fetched from `system.columns`. As simple to drive as JSONEachRow,
-/// but binary on the wire so the server skips JSON parsing.
+/// schema fetched from `system.columns`. The rows are binary on the wire, so
+/// the server parses no JSON outside a `JSON` column.
 ///
 /// Rows that supply different sets of defaulted columns go out as separate
 /// INSERTs. Over HTTP each set's INSERT stays open until [`end`][Self::end].
@@ -299,21 +299,11 @@ impl DynamicInsert {
         table: &str,
         schema_cache: Arc<DynamicSchemaCache>,
     ) -> Self {
-        Self {
-            backend: Backend::Http {
-                client,
-                cache: schema_cache,
-            },
-            database: database.to_string(),
-            table: table.to_string(),
-            schema: None,
-            active: Vec::new(),
-            opened: Vec::new(),
-            rows_written: 0,
-            lost_rows: false,
-            timeouts: InsertTimeouts::default(),
-            refresh: SchemaRefresh::default(),
-        }
+        let backend = Backend::Http {
+            client,
+            cache: schema_cache,
+        };
+        Self::new(backend, database, table, None)
     }
 
     /// Insert over the native protocol against a caller-supplied schema.
@@ -321,14 +311,24 @@ impl DynamicInsert {
     /// before opening the insert.
     #[cfg(feature = "tcp")]
     pub fn tcp(client: TcpClient, database: &str, table: &str, schema: Arc<DynamicSchema>) -> Self {
+        let backend = Backend::Tcp {
+            client,
+            cache: None,
+        };
+        Self::new(backend, database, table, Some(schema))
+    }
+
+    fn new(
+        backend: Backend,
+        database: &str,
+        table: &str,
+        schema: Option<Arc<DynamicSchema>>,
+    ) -> Self {
         Self {
-            backend: Backend::Tcp {
-                client,
-                cache: None,
-            },
+            backend,
             database: database.to_string(),
             table: table.to_string(),
-            schema: Some(schema),
+            schema,
             active: Vec::new(),
             opened: Vec::new(),
             rows_written: 0,
@@ -416,11 +416,7 @@ impl DynamicInsert {
         let schema = self
             .schema
             .as_ref()
-            .ok_or_else(|| DynamicError::EncodingError {
-                column: String::new(),
-                message: "schema not available after fetch".to_string(),
-                code: None,
-            })?;
+            .ok_or_else(|| enc_err("", "schema not available after fetch"))?;
 
         let shape: Vec<bool> = default_shape(row, raw_names, schema).collect();
         let selected = select_columns(row, raw_names, schema);
@@ -437,11 +433,7 @@ impl DynamicInsert {
             selected
         };
         if columns.is_empty() {
-            return Err(DynamicError::EncodingError {
-                column: String::new(),
-                message: "no columns to insert for this row".to_string(),
-                code: None,
-            });
+            return Err(enc_err("", "no columns to insert for this row"));
         }
         let json_columns = schema.has_json_columns();
         let set: Vec<String> = schema
@@ -509,11 +501,7 @@ impl DynamicInsert {
             Backend::Tcp { client, .. } => {
                 let full = self.full_table();
                 if defaults_only {
-                    return Err(DynamicError::EncodingError {
-                        column: String::new(),
-                        message: "no columns to insert for this row".to_string(),
-                        code: None,
-                    });
+                    return Err(enc_err("", "no columns to insert for this row"));
                 }
                 let sql = format!("INSERT INTO {target} ({cols_sql}) FORMAT Native");
                 let headers: Vec<(String, String)> = columns
@@ -661,11 +649,7 @@ impl DynamicInsert {
             ..
         } = self;
         let Some(Active { columns, sink, .. }) = active.get_mut(index) else {
-            return Err(DynamicError::EncodingError {
-                column: String::new(),
-                message: "insert sink not initialised".to_string(),
-                code: None,
-            });
+            return Err(enc_err("", "insert sink not initialised"));
         };
 
         let dynamic_row = match passthrough {
@@ -985,11 +969,7 @@ fn transport(full_table: &str, source: crate::Error) -> DynamicError {
 /// changes.
 #[cfg(feature = "tcp")]
 fn unencodable(e: &crate::Error) -> DynamicError {
-    DynamicError::EncodingError {
-        column: String::new(),
-        message: e.to_string(),
-        code: None,
-    }
+    enc_err("", &e.to_string())
 }
 
 /// Classify a sink error as a transport failure (retry the batch), schema drift
@@ -1449,8 +1429,7 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// The same classification, reached through the real sink: a server that
-    /// never answers the INSERT, and one that hangs up after opening it.
+    /// Whole inserts over TCP against a scripted server.
     #[cfg(feature = "tcp")]
     mod over_tcp {
         use std::time::Duration;

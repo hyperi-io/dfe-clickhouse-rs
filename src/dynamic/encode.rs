@@ -452,7 +452,7 @@ fn write_default(pt: &ParsedType, col: &str, buf: &mut Vec<u8>) -> Result<(), Dy
     Ok(())
 }
 
-fn enc_err(col: &str, msg: &str) -> DynamicError {
+pub(super) fn enc_err(col: &str, msg: &str) -> DynamicError {
     DynamicError::EncodingError {
         column: col.to_string(),
         message: msg.to_string(),

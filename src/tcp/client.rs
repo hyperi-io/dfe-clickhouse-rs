@@ -424,17 +424,11 @@ impl TcpClient {
         name: &str,
         value: Option<&str>,
     ) -> Result<TcpInsertSession> {
-        let Some(value) = value else {
-            let settings = self.query_settings.to_vec();
-            return client_ext::open_insert(conn, query_id, sql, settings).await;
-        };
-        let mut settings: Vec<(String, String)> = self
-            .query_settings
-            .iter()
-            .filter(|(n, _)| n != name)
-            .cloned()
-            .collect();
-        settings.push((name.to_string(), value.to_string()));
+        let mut settings = self.query_settings.to_vec();
+        if let Some(value) = value {
+            settings.retain(|(n, _)| n != name);
+            settings.push((name.to_string(), value.to_string()));
+        }
         client_ext::open_insert(conn, query_id, sql, settings).await
     }
 

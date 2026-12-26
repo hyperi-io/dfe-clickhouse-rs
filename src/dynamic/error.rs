@@ -18,7 +18,7 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum DynamicError {
-    /// Column type string could not be parsed.
+    /// The encoder can't write the column's type.
     #[error("unsupported type '{type_str}' for column '{column}'")]
     UnsupportedType {
         /// Column the type was declared on.

@@ -15,9 +15,10 @@
 //! # Recycle semantics
 //!
 //! [`ConnectionHandle::is_alive`] checks the poisoned flag and whether a
-//! clone closed the connection; it does not probe the socket. The actor's reader sub-task poisons on any I/O
-//! failure and the writer arms poison on any send failure, so a torn
-//! connection is flagged before its channel ever closes.
+//! clone closed the connection. It does not probe the socket. The actor's
+//! reader sub-task poisons on any I/O failure and the writer arms poison on
+//! any send failure, so a torn connection is flagged before its channel ever
+//! closes.
 //!
 //! Refusing a connection shuts its actor down and waits, so the socket
 //! and the reader sub-task are gone before the slot refills. That wait
@@ -492,9 +493,8 @@ pub enum ConnectKindConfig {
     #[default]
     Plain,
     /// TLS over TCP. Held even when `tls` is off so the
-    /// struct layout stays stable; connecting then returns an error
-    /// if the feature is missing rather than silently downgrading to
-    /// plain.
+    /// struct layout stays stable. Without the feature every connection
+    /// fails and none falls back to plain.
     Tls {
         /// SNI sent in the ClientHello and the name every endpoint's
         /// certificate is validated against. `None` validates each endpoint

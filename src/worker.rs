@@ -254,11 +254,11 @@ async fn run<W: CommandWorker>(
         }
     }
 
-    // A late send fails from here on. What is queued is refused, not run: a
-    // query or INSERT cut off by the shutdown could commit behind a caller
-    // that sends it again. On its own task, because `recv` waits for every
-    // sender that took a slot before the close, one never polled again included.
+    // Refused, not run: an INSERT the shutdown cut off could commit behind a
+    // caller that sends it again.
     rx.close();
+    // On a task of its own, because `recv` waits for every sender that took a
+    // slot before the close, even one never polled again.
     tokio::spawn(async move {
         while let Some((cmd, _)) = rx.recv().await {
             W::refuse(cmd);
@@ -280,6 +280,7 @@ mod tests {
     const REFUSED: u64 = u64::MAX;
 
     /// Toy worker: a counter with increment/get/wait-for-shutdown.
+    #[derive(Default)]
     struct Counter {
         n: u64,
         on_shutdown_fired: Arc<Notify>,
@@ -323,13 +324,7 @@ mod tests {
 
     #[tokio::test]
     async fn counter_handles_command_and_replies() {
-        let control = spawn(
-            Counter {
-                n: 0,
-                on_shutdown_fired: Arc::new(Notify::new()),
-            },
-            8,
-        );
+        let control = spawn(Counter::default(), 8);
         let handle = control.handle();
 
         handle.send(CounterCmd::Inc).await.unwrap();
@@ -344,13 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn handle_clones_send_independently() {
-        let control = spawn(
-            Counter {
-                n: 0,
-                on_shutdown_fired: Arc::new(Notify::new()),
-            },
-            8,
-        );
+        let control = spawn(Counter::default(), 8);
 
         let h1 = control.handle();
         let h2 = control.handle();
@@ -409,13 +398,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_after_shutdown_returns_send_error() {
-        let control = spawn(
-            Counter {
-                n: 0,
-                on_shutdown_fired: Arc::new(Notify::new()),
-            },
-            8,
-        );
+        let control = spawn(Counter::default(), 8);
         let handle = control.handle();
         control.shutdown().await.unwrap();
 
@@ -475,13 +458,7 @@ mod tests {
     // Current-thread runtime: the worker has not run when the shutdown is signalled.
     #[tokio::test]
     async fn shutdown_refuses_the_commands_still_queued() {
-        let control = spawn(
-            Counter {
-                n: 0,
-                on_shutdown_fired: Arc::new(Notify::new()),
-            },
-            8,
-        );
+        let control = spawn(Counter::default(), 8);
         let handle = control.handle();
         let (tx, rx) = oneshot::channel();
         handle.send(CounterCmd::Get(tx)).await.unwrap();
@@ -494,10 +471,7 @@ mod tests {
     /// Shutdown can land after a command leaves the queue and before it runs.
     #[tokio::test]
     async fn shutdown_refuses_a_dequeued_command_it_beats() {
-        let mut worker = Counter {
-            n: 0,
-            on_shutdown_fired: Arc::new(Notify::new()),
-        };
+        let mut worker = Counter::default();
         let (shutdown, mut signalled) = oneshot::channel();
         shutdown.send(()).unwrap();
         let (tx, rx) = oneshot::channel();
@@ -518,13 +492,7 @@ mod tests {
     /// after the worker has gone.
     #[tokio::test]
     async fn shutdown_refuses_a_command_sent_into_a_slot_taken_before_it() {
-        let control = spawn(
-            Counter {
-                n: 0,
-                on_shutdown_fired: Arc::new(Notify::new()),
-            },
-            8,
-        );
+        let control = spawn(Counter::default(), 8);
         let handle = control.handle();
         let slot = handle.tx.reserve().await.unwrap();
 
@@ -541,13 +509,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_does_not_wait_for_a_sender_holding_a_slot() {
-        let control = spawn(
-            Counter {
-                n: 0,
-                on_shutdown_fired: Arc::new(Notify::new()),
-            },
-            1,
-        );
+        let control = spawn(Counter::default(), 1);
         let handle = control.handle();
         handle.send(CounterCmd::Inc).await.unwrap();
         let mut waiting = std::pin::pin!(handle.send(CounterCmd::Inc));
