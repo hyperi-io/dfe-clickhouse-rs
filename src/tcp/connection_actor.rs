@@ -104,6 +104,10 @@ const STREAM_CHANNEL_CAPACITY: usize = 4;
 /// thereby its pool slot, indefinitely.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound on the wait for the server's reason after an INSERT write broke.
+/// Any exception was on the wire before the server closed its end.
+const LAST_WORD_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Upper bound on flushing and closing the write half at shutdown. Past it the
 /// actor drops the socket unflushed, since the peer is not reading.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -126,6 +130,9 @@ pub(crate) const MAX_INSERT_BLOCK_BYTES: usize = 512 * 1024 * 1024;
 enum ActorState {
     Idle,
     InsertActive,
+    /// The connection broke under an INSERT, which every later command of that
+    /// INSERT reports.
+    InsertCutOff,
 }
 
 /// Commands the [`ConnectionActor`] accepts.
@@ -1013,20 +1020,29 @@ impl ConnectionActor {
             Err(e) => Err(e),
         };
         if sent.is_err() {
-            self.state = ActorState::Idle;
+            self.end_insert();
         }
         let _ = reply.send(sent.map_err(may_be_stored));
     }
 
+    /// The INSERT is over, and its connection serves other commands unless it
+    /// broke.
+    fn end_insert(&mut self) {
+        self.state = if self.poisoned.load(Ordering::Acquire) {
+            ActorState::InsertCutOff
+        } else {
+            ActorState::Idle
+        };
+    }
+
     /// Read what the server has already sent about the open INSERT, without
-    /// waiting for more. An `Err` ends the INSERT, and any but a server
-    /// exception, which no EndOfStream follows, poisons the connection.
+    /// waiting for more. An `Err` ends the INSERT with its rows unterminated,
+    /// so it poisons the connection: the server would read the next command as
+    /// more rows.
     fn take_queued(&mut self) -> Result<()> {
         loop {
             let ended = match self.pkt_rx.try_recv() {
-                Ok(ReaderMessage::Packet(ServerPacket::Exception(exc))) => {
-                    return Err(exc.into_error());
-                }
+                Ok(ReaderMessage::Packet(ServerPacket::Exception(exc))) => exc.into_error(),
                 // Progress / Log -- keep draining.
                 Ok(ReaderMessage::Packet(_)) => continue,
                 Err(mpsc::error::TryRecvError::Empty) => return Ok(()),
@@ -1044,13 +1060,19 @@ impl ConnectionActor {
 
     /// Why an INSERT write ended with `failed`: the server's own exception
     /// where one was on its way, else `failed`. A write that timed out has a
-    /// peer that may never answer, so only a broken one waits.
+    /// peer that may never answer, so only a broken one waits, for
+    /// [`LAST_WORD_TIMEOUT`] at most.
     async fn said_or(&mut self, failed: Error) -> Error {
         self.poisoned.store(true, Ordering::Release);
         let answer = if matches!(failed, Error::TimedOut) {
             self.take_queued()
         } else {
-            self.drain_to_end_of_stream().await
+            let limit = self
+                .read_timeout
+                .map_or(LAST_WORD_TIMEOUT, |t| t.min(LAST_WORD_TIMEOUT));
+            tokio::time::timeout(limit, self.read_to_end_of_stream())
+                .await
+                .unwrap_or(Ok(()))
         };
         match answer {
             Err(said @ Error::ServerException { .. }) => said,
@@ -1243,7 +1265,7 @@ impl CommandWorker for ConnectionActor {
     async fn handle(&mut self, cmd: Self::Command) {
         // A command queued behind the one that poisoned the stream must not reach it.
         // An open INSERT still drains first, so a rejection buffered ahead of a close surfaces.
-        let continues_insert = self.state == ActorState::InsertActive
+        let continues_insert = self.state != ActorState::InsertCutOff
             && matches!(
                 cmd,
                 ConnectionCmd::SendInsertBlock { .. } | ConnectionCmd::FinishInsert { .. }
@@ -1271,6 +1293,10 @@ impl CommandWorker for ConnectionActor {
                 // The misuse is the open call's error; the caller can
                 // finish_insert and retry.
                 let _ = issued.send(Err(Error::Custom("tcp: actor busy in INSERT".into())));
+            }
+            // Only a poisoned connection is in this state, so nothing gets here.
+            (ActorState::InsertCutOff, cmd) => {
+                refuse_unsent(cmd, "tcp: connection is poisoned; command not sent");
             }
             (
                 ActorState::Idle,
@@ -1343,9 +1369,7 @@ impl CommandWorker for ConnectionActor {
             }
             (ActorState::InsertActive, ConnectionCmd::FinishInsert { limit, reply }) => {
                 let result = self.do_finish_insert(limit).await;
-                // The session is over either way, so return to Idle and
-                // leave the connection reusable for non-INSERT commands.
-                self.state = ActorState::Idle;
+                self.end_insert();
                 if reply.send(result).is_err() {
                     tracing::warn!(
                         target: "clickhouse::tcp",
@@ -1807,6 +1831,24 @@ mod tests {
         }
     }
 
+    /// An INSERT command on a broken connection that has no INSERT is misuse,
+    /// and says nothing about stored rows.
+    #[tokio::test]
+    async fn an_insert_never_opened_is_not_blamed_on_the_connection() {
+        let (handle, _server) = paired().await;
+        handle.poison();
+        for e in [
+            handle.finish_insert().await,
+            handle.send_insert_block(Vec::new(), 1, 1).await,
+        ] {
+            let e = e.expect_err("no INSERT is open");
+            assert!(
+                matches!(&e, Error::Custom(why) if why.contains("no INSERT")),
+                "{e:?}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_command_that_starts_work_is_refused_as_retriable() {
         let refused = |build: fn(oneshot::Sender<Result<()>>) -> ConnectionCmd| {
@@ -2148,6 +2190,8 @@ mod tests {
             let (handle, mut server, mut client) =
                 paired_by(DBMS_TCP_PROTOCOL_VERSION, config).await;
             open_insert(&handle, &mut server).await;
+            // A fixed size, which the kernel doesn't grow once it is full.
+            client.set_send_buffer_size(16 * 1024).unwrap();
             // Until the kernel takes no more, once it has passed on what it can.
             let zeros = vec![0; 65536];
             let mut quiet = 0;
@@ -2860,48 +2904,93 @@ mod tests {
     async fn full_duplex_exception_aborts_send() {
         let (handle, mut server) = paired().await;
 
-        // Server side: drain BeginInsert bytes, send schema block, then
-        // push a single Exception (no EndOfStream after it -- the
-        // realistic terminal shape) simulating a constraint violation
-        // surfaced before the client's second SendInsertBlock.
-        let server_task = tokio::spawn(async move {
-            let _drained = drain_client_bytes(&mut server).await;
-            write_schema_block(&mut server, &[("n", "UInt64")]).await;
-            // Push an Exception "between blocks" -- give the actor a
-            // moment to handle the schema block first.
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            write_exception(&mut server, 241, "MEMORY_LIMIT_EXCEEDED").await;
-            server
-        });
+        open_insert(&handle, &mut server).await;
+        write_exception(&mut server, 241, "MEMORY_LIMIT_EXCEEDED").await;
 
-        handle
-            .begin_insert(
-                "q_fd".into(),
-                "INSERT INTO t FORMAT Native".into(),
-                Vec::new(),
-                Vec::new(),
-            )
+        // Blocks go out until the reader has queued the Exception.
+        let send = async {
+            loop {
+                if let Err(e) = handle.send_insert_block(Vec::new(), 1, 0).await {
+                    break e;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let err = tokio::time::timeout(Duration::from_secs(30), send)
             .await
-            .expect("begin_insert should succeed");
-
-        // Wait long enough for the Exception to land in the reader's
-        // mpsc queue, then call send_insert_block -- the try_recv
-        // drain must see the Exception and abort before writing.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let err = handle
-            .send_insert_block(Vec::new(), 1, 0)
-            .await
-            .expect_err("send_insert_block must surface the queued Exception");
+            .expect("send_insert_block must surface the queued Exception");
         match err {
             Error::ServerException { code, .. } => assert_eq!(code, 241),
             other => panic!("expected ServerException(241), got {other:?}"),
         }
 
-        // Actor should be Idle again; connection still usable for
-        // non-INSERT commands.
-        assert!(handle.is_alive());
+        assert!(
+            !handle.is_alive(),
+            "the rows have no terminator, so the pool must not reuse the connection"
+        );
+    }
 
-        let _server = server_task.await.unwrap();
+    /// A rejection queued before the INSERT's end leaves its rows without a
+    /// terminator, and the server would read the next borrower's query as more
+    /// rows. So the connection lives on only where the terminator went out.
+    #[tokio::test]
+    async fn a_connection_outlives_a_rejection_only_with_its_rows_ended() {
+        use tokio::io::AsyncReadExt;
+
+        for queued_first in [true, false] {
+            let (handle, mut server) = paired().await;
+            open_insert(&handle, &mut server).await;
+            let err = if queued_first {
+                write_exception(&mut server, 469, "constraint violated").await;
+                // Time for the reader to queue it, which the end then finds.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                handle.finish_insert().await
+            } else {
+                let finishing = handle.clone();
+                let finish = tokio::spawn(async move { finishing.finish_insert().await });
+                server.readable().await.unwrap();
+                write_exception(&mut server, 469, "constraint violated").await;
+                finish.await.unwrap()
+            }
+            .expect_err("the INSERT failed");
+            assert!(
+                matches!(err, Error::ServerException { code: 469, .. }),
+                "{err:?}"
+            );
+
+            let alive = handle.is_alive();
+            drop(handle);
+            let mut terminator = Vec::new();
+            let _ = server.read_to_end(&mut terminator).await;
+            assert_eq!(alive, !terminator.is_empty(), "queued {queued_first}");
+        }
+    }
+
+    /// A write that breaks waits a moment for the server's reason, and no
+    /// longer, while the read half stays open and silent.
+    #[tokio::test]
+    async fn a_broken_write_does_not_wait_out_the_drain() {
+        for (read_timeout, due) in [(Some(Duration::from_millis(200)), 200), (None, 1_000)] {
+            let config = ActorConfig {
+                read_timeout,
+                ..ActorConfig::default()
+            };
+            let (handle, mut server, client) = paired_by(DBMS_TCP_PROTOCOL_VERSION, config).await;
+            open_insert(&handle, &mut server).await;
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+
+            // Nothing more is on the socket, so only the timers move the clock.
+            tokio::time::pause();
+            let began = tokio::time::Instant::now();
+            let err = handle
+                .send_insert_block(Vec::new(), 1, 0)
+                .await
+                .expect_err("the write half is shut");
+            let waited = began.elapsed().as_millis();
+            tokio::time::resume();
+            assert!(!matches!(err, Error::TimedOut), "{err:?}");
+            assert!((due..=due + 1).contains(&waited), "{waited} ms, not {due}");
+        }
     }
 
     // -----------------------------------------------------------------

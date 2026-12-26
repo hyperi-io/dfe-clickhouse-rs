@@ -57,9 +57,8 @@ full = [
 ]
 
 [dependencies]
-# A crates.io release alone: CONTRIBUTING.md, "Stay close to upstream". Exact,
-# because `src/sql.rs` calls an escaper upstream may change in any release.
-clickhouse = { version = "=0.15.3", default-features = false }
+# A crates.io release alone: CONTRIBUTING.md, "Stay close to upstream".
+clickhouse = { version = ">=0.15.3, <0.16", default-features = false }
 
 serde = { version = ">=1.0.229, <2", features = ["derive"] }
 bytes = ">=1.12.2, <2"
@@ -87,7 +86,7 @@ serde_json = { version = ">=1.0.157, <2", optional = true }
 
 [dev-dependencies]
 # `-native-roots` picks the trust source, and the HTTPS connector needs `-aws-lc` as well.
-clickhouse = { version = "0.15.3", default-features = false, features = ["test-util", "rustls-tls-aws-lc", "rustls-tls-native-roots"] }
+clickhouse = { version = ">=0.15.3, <0.16", default-features = false, features = ["test-util", "rustls-tls-aws-lc", "rustls-tls-native-roots"] }
 tokio = { version = ">=1.54.2, <2", features = ["full", "test-util"] }
 serde_json = ">=1.0.157, <2"
 dotenvy = ">=0.15.7, <0.16"

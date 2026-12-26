@@ -58,7 +58,7 @@ Where each box in Figure 1 lives and the feature that builds it:
 ## External dependencies
 
 - A ClickHouse server, over its HTTP port or its native port.
-- The published `clickhouse` crate, pinned to one exact release. `src/sql.rs` calls upstream's escaper, which upstream may change in any release.
+- The published `clickhouse` crate, in the range `Cargo.toml` names.
 - `tokio`, which every client in the crate runs on.
 
 `Cargo.toml` lists the rest.
@@ -80,7 +80,7 @@ That choice is what keeps the code able to travel back. `ClickHouse/clickhouse-r
 
 ## The layers
 
-Three modules are always built: `src/native/` (the Native wire codec), `src/error.rs` (`Error` and the server codes worth retrying) and `src/sql.rs` (`identifier` and `string`, which quote names and values for SQL text). Every other layer is a Cargo feature. `ext` adds no dependency beyond upstream's, and `tcp` is opt-in because it does.
+Four modules are always built: `src/native/` (the Native wire codec), `src/error.rs` (`Error`), `src/codes.rs` (the server codes worth retrying) and `src/sql.rs` (`identifier` and `string`, which quote names and values for SQL text). Every other layer is a Cargo feature. `ext` adds no dependency beyond upstream's, and `tcp` is opt-in because it does.
 
 Each feature, its module and what it owns:
 

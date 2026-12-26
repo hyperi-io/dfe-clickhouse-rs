@@ -87,7 +87,7 @@ Extensions to the official ClickHouse Rust client, in a separate crate that depe
 | `src/dynamic/` | runtime-schema inserts -- the schema cache, encode, insert |
 | `src/unified.rs` | `UnifiedClient`, the dispatch enum over both transports |
 | `src/tls.rs`, `src/worker.rs` | rustls trust for TCP, and the internal primitive the connection actor uses |
-| `src/error.rs`, `src/sql.rs` | the error type and its retry codes, and SQL quoting |
+| `src/error.rs`, `src/codes.rs`, `src/sql.rs` | the error type, the retriable server codes and SQL quoting |
 | `tests/wire_docker.rs` | the type matrix against a pinned ClickHouse in Docker |
 | `tests/*_live.rs` | ignored by default -- they need a ClickHouse cluster |
 | `docs/` | the architecture, coverage, insert formats, type support, the unified client, and `crate.md`, the crates.io page |

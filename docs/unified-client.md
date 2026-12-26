@@ -65,7 +65,7 @@ flowchart LR
 
 `fetch_columns` returns column-wise `Columns` on either arm. The HTTP path sends `client_protocol_version`, so the server writes the revision of the Native format the TCP handshake negotiates, and decodes it with this crate's Native codec rather than upstream's reader, which rejects `JSON`, `Variant` and `Dynamic`. One codec serves both transports, which is why a `JSON` column reads the same over each.
 
-`dynamic_insert` resolves the schema through whichever transport is configured and returns a `DynamicInsert` bound to it. The TCP arm resolves the schema eagerly, because `DynamicInsert::tcp` needs it up front. The HTTP arm leaves it to the first write. Encoding is RowBinaryWithNamesAndTypes for HTTP and Native columnar for TCP, sharing the encoder.
+`dynamic_insert` resolves the schema through whichever transport is configured and returns a `DynamicInsert` bound to it. The first write reads the schema, or takes it from the cache, so opening an insert touches no server. Encoding is RowBinaryWithNamesAndTypes for HTTP and Native columnar for TCP, sharing the encoder.
 
 ## Opening an insert directly
 
@@ -85,7 +85,8 @@ Test `DynamicError::is_retriable()`, not the variant:
 ```rust,ignore
 match insert.end().await {
     Ok(rows) => println!("stored {rows} rows"),
-    // The whole batch again. Some of it may be stored.
+    // Some of the batch may be stored on either arm: an INSERT before the one
+    // that failed can have landed, and after a retriable error so can that one.
     Err(e) if e.is_retriable() => retry(batch, e),
     Err(e) => dead_letter(batch, e),
 }
@@ -100,13 +101,15 @@ What each variant means, over either transport:
 | `SchemaMismatch` | The table is gone or no longer matches the cached schema | yes |
 | `Transport` | The connection, the login or the server failed, not the rows | yes |
 | `UnsupportedType` | The encoder can't write the column's type | no |
-| `EncodingError` | The encoder or the server rejected a value | no |
+| `EncodingError` | The encoder or the server rejected the rows | no |
 
-`Transport` covers a connection that never opens or breaks part-way, a timeout, a proxy's error page, a rejected login, a missing grant, and a server that can't take rows, such as a full disk or a memory limit. A server code this crate doesn't know is one too, so it never reads as bad rows. A connection can fail to open on an unreachable server, an unreadable CA file or a rejected certificate. After a `Transport` failure the server may have stored the rows, so a retry is at-least-once ([deduplication](insert-formats.md#defaulted-columns-split-a-batch-into-inserts)).
+`Transport` covers a connection that never opens or breaks part-way, a timeout, a proxy's error page, a rejected login, a missing grant, and a server that can't take rows, such as a full disk or a memory limit. A connection can fail to open on an unreachable server, an unreadable CA file or a rejected certificate. After a `Transport` failure the server may have stored the rows, so a retry is at-least-once ([deduplication](insert-formats.md#defaulted-columns-split-a-batch-into-inserts)).
 
-`Error::server_code` and `DynamicError::server_code` return the server's exception code on either transport. The crate never retries an insert, so the caller does, with the whole batch. `DynamicError::is_retriable` says whether the same rows may land on another attempt. It covers more than `Error::is_retriable_code`, which leaves out the codes someone has to act on: a rejected login, a missing grant, a full disk (243) or a dropped table (60). Back off between attempts, and alert on those.
+`Error::server_code` and `DynamicError::server_code` return the server's exception code on either transport. The crate never retries an insert, so the caller does, with the whole batch.
 
-Two codes can be about the table or a value: 117 (`INCORRECT_DATA`) and 70 (`CANNOT_CONVERT_TYPE`). Both are `SchemaMismatch`, so [compare the schemas](#refreshing-a-cached-schema) before a second attempt.
+`Error::is_retriable_code` holds the rule: a code is retriable only where no value in a row can raise it. A dead letter keeps its rows, but a batch retried for ever stops its table, so a code a value can raise, or one this crate doesn't know, reads as `EncodingError`. Some retriable codes wait for someone to act: a rejected login, a missing grant, a full disk (243) or a dropped table (60). Back off between attempts, and alert.
+
+Two codes mean two things, and the message tells them apart. 117 (`INCORRECT_DATA`) is `SchemaMismatch` where the table no longer has a type the insert declared, and `EncodingError` where a `JSON` column rejects a document. 252 (`TOO_MANY_PARTS`) is `Transport`, except for one INSERT over the partition limit, which fails until its rows are split.
 
 An insert that has lost rows is finished. Each later call on it, `end()` included, returns the first failure again with its class and code.
 
@@ -114,8 +117,10 @@ An insert that has lost rows is finished. Each later call on it, `end()` include
 
 `with_timeouts(InsertTimeouts::new(send, end))` bounds each step on the client side. A step past its bound fails retriable, and `DynamicError::is_timed_out` says so.
 
-- `send` bounds opening the INSERT and each send, and over HTTP the schema read the insert makes.
-- `end` bounds the server's final answer. Over TCP it replaces the client's read timeout on the last write, and the wait for that answer is 30 s where `end` is `None`.
+- `send` bounds the schema read, opening the INSERT and each send.
+- `end` bounds the server's final answer. Over TCP it covers the last write as well. Where it is `None`, that write has the client's read timeout and the answer has 30 s.
+
+A step past its bound says only that the client stopped waiting. The server may still store the rows.
 
 ## Refreshing a cached schema
 

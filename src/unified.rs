@@ -142,44 +142,33 @@ impl UnifiedClient {
         Ok(Columns { blocks })
     }
 
-    /// Open a dynamic insert, schema from `cache` else `system.columns`. TCP
-    /// resolves it here because `DynamicInsert::tcp` needs it up front.
+    /// Open a dynamic insert. The first write takes the schema from `cache`, else
+    /// reads `system.columns` within
+    /// [`InsertTimeouts::send`][crate::dynamic::InsertTimeouts::send].
     ///
     /// # Errors
     ///
-    /// TCP only: [`crate::Error::Dynamic`] if the schema query fails or the
-    /// table has no columns. Both are retriable once the cache is cold.
+    /// None. Nothing is read or connected before the first write.
     #[cfg(feature = "dynamic")]
     #[cfg_attr(docsrs, doc(cfg(feature = "dynamic")))]
+    // Every caller awaits it.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     pub async fn dynamic_insert(
         &self,
         database: &str,
         table: &str,
         cache: std::sync::Arc<crate::dynamic::DynamicSchemaCache>,
     ) -> Result<crate::dynamic::DynamicInsert> {
-        use crate::dynamic::{DynamicInsert, fetch_dynamic_schema_tcp};
+        use crate::dynamic::DynamicInsert;
 
-        // Two arms, one of which returns: `if let` would have to name the
-        // other arm's binding a second time to reach the TCP client.
-        #[allow(clippy::single_match_else)]
-        let client = match self {
-            Self::Http(client) => {
-                return Ok(DynamicInsert::http(client.clone(), database, table, cache));
+        Ok(match self {
+            Self::Http(client) => DynamicInsert::http(client.clone(), database, table, cache),
+            Self::Tcp(client) => {
+                // Built before the clone, which shares only a pool that exists.
+                client.pool();
+                DynamicInsert::tcp_cached(client.clone(), database, table, cache)
             }
-            Self::Tcp(client) => client,
-        };
-
-        let full = format!("{database}.{table}");
-        let schema = if let Some(cached) = cache.get(&full) {
-            cached
-        } else {
-            // Boxed: a cold read only, and inline it would size every caller's
-            // future to match.
-            let fetched = Box::pin(fetch_dynamic_schema_tcp(client, database, table, None)).await?;
-            cache.insert(&full, std::sync::Arc::clone(&fetched));
-            fetched
-        };
-        Ok(DynamicInsert::tcp(client.clone(), database, table, schema).with_schema_cache(cache))
+        })
     }
 }
 
@@ -613,8 +602,8 @@ mod tests {
         let mock = Mock::new();
         let client = UnifiedClient::Http(Client::default().with_url(mock.url()));
 
-        // UNKNOWN_TABLE, then TOO_MANY_SIMULTANEOUS_QUERIES.
-        for (code, retriable) in [(60, false), (202, true)] {
+        // SYNTAX_ERROR, then TOO_MANY_SIMULTANEOUS_QUERIES.
+        for (code, retriable) in [(62, false), (202, true)] {
             for call in ["ping", "execute", "fetch_columns"] {
                 mock.add(handlers::exception(code));
                 let outcome = match call {
@@ -667,34 +656,74 @@ mod tests {
         sock
     }
 
+    /// The first write reads the schema over the insert's own transport and
+    /// caches it, comments included.
     #[cfg(feature = "dynamic")]
     #[tokio::test]
-    async fn tcp_dynamic_insert_reads_the_schema_once_then_caches_it() {
+    async fn a_tcp_insert_reads_its_schema_on_the_first_write() {
         use std::time::Duration;
 
-        let (client, server) = scripted(serve_system_columns).await;
+        use crate::tcp::mock::read_to_empty_block;
+
+        let (client, server) = scripted(|mut sock| async move {
+            read_to_empty_block(&mut sock).await;
+            let mut sock = serve_system_columns(sock).await;
+            read_to_empty_block(&mut sock).await;
+            write_schema_block(&mut sock, &[("id", "UInt64")]).await;
+            sock
+        })
+        .await;
         let cache = crate::dynamic::DynamicSchemaCache::new(Duration::from_secs(300));
 
-        let insert = client
+        let mut insert = client
             .dynamic_insert("dfe", "events", cache.clone())
             .await
-            .expect("the mock served system.columns");
+            .expect("nothing is read yet");
+        assert!(insert.schema().is_none() && cache.get("dfe.events").is_none());
 
-        let schema = insert.schema().expect("tcp resolves the schema up front");
+        let row = serde_json::json!({ "id": 1 });
+        insert
+            .write_map(row.as_object().unwrap())
+            .await
+            .expect("the mock serves the schema, then the INSERT");
+        let schema = insert.schema().expect("read by the write");
         assert_eq!(schema.table, "dfe.events");
         assert_eq!(schema.len(), 2);
-        assert!(schema.column("id").is_some());
         assert_eq!(schema.optional_columns().count(), 1);
         assert_eq!(schema.comment, "events");
         assert_eq!(schema.column("tag").expect("served").comment, "the tag");
-
-        // The mock is scripted for one query, so a second fetch finds nothing.
-        let cached = client
-            .dynamic_insert("dfe", "events", cache)
-            .await
-            .expect("second call is served from the cache");
-        assert_eq!(cached.schema().expect("cached schema").len(), 2);
+        assert!(cache.get("dfe.events").is_some());
 
         let _sock = server.await.unwrap();
+    }
+
+    /// `InsertTimeouts::send` bounds the schema read over TCP, against a server
+    /// that never answers it.
+    #[cfg(feature = "dynamic")]
+    #[tokio::test]
+    async fn the_send_bound_covers_a_tcp_schema_read() {
+        use std::time::Duration;
+
+        use crate::dynamic::{DynamicError, DynamicSchemaCache, InsertTimeouts};
+
+        let (client, server) = scripted(|sock| async move { sock }).await;
+        let cache = DynamicSchemaCache::new(Duration::from_secs(300));
+        let bound = Some(Duration::from_millis(250));
+        let mut insert = client
+            .dynamic_insert("dfe", "events", cache)
+            .await
+            .unwrap()
+            .with_timeouts(InsertTimeouts::new(bound, None));
+        let row = serde_json::json!({ "id": 1 });
+        let write = insert.write_map(row.as_object().unwrap());
+        let err = tokio::time::timeout(Duration::from_secs(30), write)
+            .await
+            .expect("the bound ends it")
+            .expect_err("nothing answers");
+        assert!(
+            matches!(err, DynamicError::SchemaFetch { .. }) && err.is_timed_out(),
+            "{err:?}"
+        );
+        server.abort();
     }
 }

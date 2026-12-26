@@ -15,6 +15,8 @@ use std::future::Future;
 use clickhouse::Client;
 use clickhouse::error::{Error, Result};
 
+use crate::codes;
+
 /// A `Code: N. DB::Exception: ...` rejection out of [`Error::BadResponse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -40,13 +42,12 @@ impl ServerException {
         };
         let body = body.trim();
 
+        let code = codes::code_head(body)?;
+
         // Upstream's `collect_response` in `response.rs` writes the
         // `X-ClickHouse-Exception-Code` header as `Code: {code}` for a body that
         // is empty, not UTF-8, or fails mid-read.
-        if let Some(code) = body
-            .strip_prefix("Code: ")
-            .and_then(|c| c.parse::<i32>().ok())
-        {
+        if !body.contains('.') {
             return Some(Self {
                 code,
                 name: None,
@@ -54,13 +55,6 @@ impl ServerException {
                 stack_trace: None,
             });
         }
-
-        let code: i32 = body
-            .strip_prefix("Code: ")?
-            .split_once('.')
-            .map(|(code, _)| code.trim())?
-            .parse()
-            .ok()?;
 
         // `DB::Exception`, `DB::NetException` and the rest share this marker.
         let after_marker = body
@@ -102,10 +96,10 @@ impl ServerException {
         })
     }
 
-    /// Off the same table as [`crate::Error::is_retriable_code`].
+    /// As [`crate::Error::is_retriable`] for the same rejection.
     #[must_use]
     pub fn is_retriable(&self) -> bool {
-        crate::Error::is_retriable_code(self.code)
+        codes::is_retriable_rejection(self.code, &self.message)
     }
 }
 
@@ -277,9 +271,9 @@ mod tests {
             message: "x".into(),
             stack_trace: None,
         };
-        // 159 = TIMEOUT_EXCEEDED, 60 = UNKNOWN_TABLE.
+        // 159 = TIMEOUT_EXCEEDED, 469 = VIOLATED_CONSTRAINT.
         assert!(exc(159).is_retriable());
-        assert!(!exc(60).is_retriable());
+        assert!(!exc(469).is_retriable());
     }
 
     #[tokio::test]

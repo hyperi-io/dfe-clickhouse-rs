@@ -735,8 +735,8 @@ impl<T: FromColumn> FromColumn for Option<T> {
 /// The values mean nothing to a non-distributed client, but the field ids are
 /// asserted rather than skipped: a misaligned or hostile encoder then surfaces
 /// as a clean error instead of a silently mis-parsed block. Field 3
-/// (`out_of_order_buckets`) appears only above the 54459 pin, so a revision
-/// bump past 54480 must revisit this.
+/// (`out_of_order_buckets`) starts at revision 54480, above the one this client
+/// advertises.
 ///
 /// # Errors
 ///

@@ -76,7 +76,7 @@ pub async fn execute_query_via_pool(
     .await
 }
 
-/// Acquire a connection and open a streaming SELECT.
+/// Acquire a connection and stream a statement's rows.
 ///
 /// Returns a [`TcpRawCursor`] that yields decoded blocks until the
 /// server emits `EndOfStream`. The cursor holds the pool's
@@ -89,18 +89,16 @@ pub async fn execute_query_via_pool(
 ///
 /// # Retry safety
 ///
-/// The retried region is the query *issue* only -- `pool.get()` plus
-/// opening the cursor. No row is consumed inside it, so a transient
-/// connect/issue failure (including a silently-dead pooled connection)
-/// is replayed safely per `retry`. Once the cursor is returned, its
-/// later `next_block()` failures happen AFTER the retried region and
-/// surface to the caller WITHOUT auto-retry. A SELECT is always
-/// retry-eligible (subject to the policy); the caller passes the
-/// client's configured `retry`.
+/// `query` can write, as an `INSERT ... SELECT` does, so `retry` covers only
+/// what fails before any of it leaves the client: taking a connection, and a
+/// connection found closed. A failure while it is being sent surfaces, because
+/// the server may have run the statement, and so does any later one from
+/// `next_block()`.
 ///
 /// # Errors
 ///
-/// A pool-acquire failure, or any error from issuing the query.
+/// A pool-acquire failure, or any error from issuing the query. After one from
+/// sending it the statement may have run.
 pub async fn execute_stream_via_pool(
     pool: &Arc<NativePool>,
     query_id: &str,
@@ -123,16 +121,21 @@ pub async fn execute_stream_via_pool(
             {
                 Ok(mut cursor) => {
                     cursor.hold_pool_slot(conn);
-                    Ok(cursor)
+                    Ok(Ok(cursor))
+                }
+                // The connection refused the command without writing it.
+                Err(e @ Error::Transient(_)) => {
+                    conn.poison();
+                    Err(e)
                 }
                 Err(e) => {
                     poison_unless_server_rejected(&conn, &e);
-                    Err(e)
+                    Ok(Err(e))
                 }
             }
         }
     })
-    .await
+    .await?
 }
 
 /// Poison `conn` unless the server merely rejected the statement.
@@ -326,15 +329,22 @@ mod tests {
 
     /// Build a one-connection pool against `addr`.
     fn pool_of(addr: String, max_size: usize) -> Arc<NativePool> {
+        pool_with(
+            addr,
+            PoolConfig {
+                max_size,
+                ..PoolConfig::default()
+            },
+        )
+    }
+
+    fn pool_with(addr: String, config: PoolConfig) -> Arc<NativePool> {
         Arc::new(
             build_pool(
                 vec![addr],
                 ConnectKindConfig::Plain,
                 HandshakeConfig::default(),
-                PoolConfig {
-                    max_size,
-                    ..PoolConfig::default()
-                },
+                config,
                 #[cfg(feature = "tls")]
                 crate::tls::TlsConfigSource::default(),
             )
@@ -491,6 +501,57 @@ mod tests {
 
         drop(conn);
         let _sock = server.await.unwrap();
+    }
+
+    /// A streamed statement can write, so once some of it has left the client a
+    /// failure surfaces instead of sending it a second time. One that fails
+    /// before that is tried again.
+    #[tokio::test]
+    async fn a_stream_is_sent_once_and_replayed_only_unsent() {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        };
+        // (case, statement bytes, connections dropped before their handshake,
+        // connections the client opens, opens)
+        for (case, bytes, dropped, opened, opens) in [
+            ("cut off part-way", 64 << 20, 0, 1, false),
+            ("never sent", 16, 1, 2, true),
+        ] {
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let addr = listener.local_addr().unwrap().to_string();
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= dropped {
+                        serve_one_handshake(&mut sock).await;
+                        // Reads no more, so a long statement stops part-way.
+                        held.push(sock);
+                    }
+                }
+            });
+            let pool = pool_with(
+                addr,
+                PoolConfig {
+                    max_size: 1,
+                    read_timeout: Some(Duration::from_millis(500)),
+                    ..PoolConfig::default()
+                },
+            );
+            let sql = "x".repeat(bytes);
+            let outcome = execute_stream_via_pool(&pool, "q", &sql, &[], &[], Some(policy)).await;
+            assert_eq!(outcome.is_ok(), opens, "{case}: {:?}", outcome.err());
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                opened,
+                "{case}"
+            );
+            server.abort();
+        }
     }
 
     /// Releasing the slot at dispatch time would let the next `get()`

@@ -50,6 +50,16 @@ pub struct TlsTrust {
     pub exclusive: bool,
 }
 
+impl TlsTrust {
+    /// Whether this names no source of trust at all, which no later read of
+    /// the files changes.
+    fn names_no_source(&self) -> bool {
+        self.extra_roots.is_empty()
+            && self.extra_intermediates.is_empty()
+            && (self.exclusive || !(self.native_roots || self.webpki_roots))
+    }
+}
+
 impl Default for TlsTrust {
     fn default() -> Self {
         // Native + webpki both on: internal-CA clusters work (OS store
@@ -113,8 +123,9 @@ impl SharedTls {
     ///
     /// # Errors
     ///
-    /// [`Error::Connect`] whatever went wrong, because no connection can open
-    /// without the trust and one opened later may.
+    /// [`Error::Connect`], because no connection can open without the trust and
+    /// one opened later may. [`Error::Custom`] for a trust that names no source,
+    /// which fails the same way every time.
     pub(crate) async fn config(
         &self,
         bound: Option<Duration>,
@@ -129,6 +140,10 @@ impl SharedTls {
             None => load.await,
         };
         resolved.cloned()
+    }
+
+    fn never_loads(&self) -> bool {
+        matches!(&self.source, TlsConfigSource::Trust(trust) if trust.names_no_source())
     }
 
     async fn load(&self) -> Result<Arc<rustls::ClientConfig>> {
@@ -155,7 +170,7 @@ impl SharedTls {
         let outcome = load.await;
         *loading = None;
         match outcome {
-            Ok(Err(Error::Custom(why))) => Err(Error::Connect(why)),
+            Ok(Err(Error::Custom(why))) if !self.never_loads() => Err(Error::Connect(why)),
             Ok(outcome) => outcome,
             Err(e) => Err(Error::Connect(format!("tls: loading the trust store: {e}"))),
         }
@@ -274,6 +289,31 @@ mod tests {
         let p = dir.path().join(name);
         std::fs::write(&p, body).unwrap();
         (dir, p)
+    }
+
+    /// A trust with nothing to load is the caller's mistake, so no retry loop
+    /// backs off on it. A file that is missing now may be there later.
+    #[tokio::test]
+    async fn a_trust_that_names_no_source_is_not_retriable() {
+        let nothing = |exclusive| TlsTrust {
+            native_roots: exclusive,
+            webpki_roots: exclusive,
+            exclusive,
+            ..TlsTrust::default()
+        };
+        let missing = TlsTrust {
+            extra_roots: vec!["/no/such/ca.pem".into()],
+            ..nothing(true)
+        };
+        for (trust, retriable) in [
+            (nothing(true), false),
+            (nothing(false), false),
+            (missing, true),
+        ] {
+            let shared = SharedTls::new(TlsConfigSource::Trust(trust.clone()));
+            let err = shared.config(None).await.expect_err("nothing loads");
+            assert_eq!(err.is_retriable(), retriable, "{trust:?}: {err:?}");
+        }
     }
 
     #[test]

@@ -2380,6 +2380,16 @@ const COERCIONS: &[Coercion] = &[
         "concat(toString(v), '/', toString(defaultValueOfTypeName(toTypeName(v))))",
         &["y/y", "y/y"],
     ),
+    refuses(
+        "a Decimal past its precision",
+        "v Decimal(5, 2)",
+        &[r#"{"v": "1000.00"}"#],
+    ),
+    refuses(
+        "UUID text with a stray letter",
+        "v UUID",
+        &[r#"{"v": "12345678-1234-5678-1234-567812345678x"}"#],
+    ),
     refuses("UInt8 past its width", "v UInt8", &[r#"{"v": 256}"#]),
     refuses("Int8 past its width", "v Int8", &[r#"{"v": 200}"#]),
     refuses("a negative UInt32", "v UInt32", &[r#"{"v": -1}"#]),
@@ -2733,10 +2743,9 @@ async fn write_n_d(
 }
 
 /// A defaulted column takes the row's value where the row carries one and the
-/// server's default where it does not, whichever shape the first row has. Over
-/// HTTP the batch is one INSERT per set of defaulted columns its rows carry,
-/// not one per change of set: three alternating rows are two INSERTs, and three
-/// over TCP, which holds one open.
+/// server's default where it does not, whichever shape the first row has. The
+/// batch is one INSERT per set of defaulted columns its rows carry, not one per
+/// change of set, so three alternating rows are two INSERTs.
 #[tokio::test]
 async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     const ORDERS: [&[Option<&str>]; 2] = [
@@ -2808,7 +2817,6 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
         .iter()
         .flat_map(|(name, _)| (0..ORDERS.len()).map(move |i| (*name, i)))
     {
-        let want = if name == "tcp" { 3 } else { 2 };
         let inserts = tcp
             .fetch_columns(&format!(
                 "SELECT count() AS c FROM system.query_log WHERE type = 'QueryFinish' \
@@ -2817,9 +2825,9 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
             ))
             .await
             .and_then(|c| c.get::<u64>("c"));
-        if !inserts.as_ref().is_ok_and(|c| *c == [want]) {
+        if !inserts.as_ref().is_ok_and(|c| *c == [2]) {
             failures.push(format!(
-                "{name} order {i}: INSERT count {inserts:?}, wanted {want}"
+                "{name} order {i}: INSERT count {inserts:?}, wanted 2"
             ));
         }
     }
@@ -3142,6 +3150,55 @@ async fn a_server_rejection_is_classed_by_who_is_at_fault() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// The next query on the pool works after a server rejected an INSERT part-way,
+/// before the client ended its rows.
+#[tokio::test]
+async fn a_rejected_insert_leaves_nothing_for_the_next_query_to_trip_on() {
+    use dfe_clickhouse::dynamic::DynamicSchemaCache;
+    use serde_json::json;
+
+    require_docker!();
+    let _one = ONE_SERVER.acquire().await.unwrap();
+    let server = server().await;
+    let tcp = server.tcp();
+    for ddl in [
+        "CREATE DATABASE IF NOT EXISTS wire",
+        "CREATE OR REPLACE TABLE wire.rejected (v String, CONSTRAINT c CHECK v = '') \
+         ENGINE = MergeTree ORDER BY v",
+    ] {
+        tcp.execute(ddl).await.unwrap();
+    }
+
+    let cache = DynamicSchemaCache::new(Duration::from_secs(300));
+    let mut insert = tcp.dynamic_insert("wire", "rejected", cache).await.unwrap();
+    let wide = json!({ "v": "x".repeat(2 << 20) });
+    insert
+        .write_map(wide.as_object().unwrap())
+        .await
+        .expect("a block this wide goes out at once");
+    // Time for the rejection to arrive, so the end finds it waiting.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rejected = insert.end().await;
+
+    let mut answers = Vec::new();
+    for _ in 0..4 {
+        let answer = tcp
+            .fetch_columns("SELECT count() AS c FROM wire.rejected")
+            .await;
+        answers.push(answer.and_then(|c| c.get::<u64>("c")));
+    }
+    server.stop().await;
+    assert!(
+        rejected
+            .as_ref()
+            .is_err_and(|e| e.server_code() == Some(469)),
+        "{rejected:?}"
+    );
+    for answer in answers {
+        assert!(matches!(answer.as_deref(), Ok([0])), "{answer:?}");
+    }
+}
+
 /// Write one `(n, v)` row through a dynamic insert that takes its schema from
 /// `cache`.
 async fn write_n_v(
@@ -3365,7 +3422,7 @@ async fn rows_of_only_defaults_land_as_the_defaults_over_http() {
 /// A failover list must verify each endpoint against its own host. The
 /// certificate is valid for `localhost` alone, and `127.0.0.1` stands in for
 /// a second host that the certificate does not name. Both have to reach the
-/// server, so the test skips one on another host.
+/// server, so the test can't run against one on another host.
 #[cfg(feature = "tls")]
 #[tokio::test]
 async fn tls_failover_verifies_each_endpoint_against_its_own_host() {
@@ -3375,8 +3432,13 @@ async fn tls_failover_verifies_each_endpoint_against_its_own_host() {
     let _one = ONE_SERVER.acquire().await.unwrap();
     let server = server().await;
     if !matches!(&*server.host, "localhost" | "127.0.0.1" | "::1") {
-        eprintln!("skipped: the server is on {}, not this host", server.host);
+        let host = server.host.clone();
         server.stop().await;
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runs the TLS failover test: the server is on {host}, not this host"
+        );
+        eprintln!("skipped: the server is on {host}, not this host");
         return;
     }
     let secure = server.secure_port;

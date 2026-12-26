@@ -257,8 +257,11 @@ async fn run<W: CommandWorker>(
     // Refused, not run: an INSERT the shutdown cut off could commit behind a
     // caller that sends it again.
     rx.close();
-    // On a task of its own, because `recv` waits for every sender that took a
-    // slot before the close, even one never polled again.
+    while let Ok((cmd, _)) = rx.try_recv() {
+        W::refuse(cmd);
+    }
+    // On a task of its own, because a sender that took a slot before the close
+    // may fill it late, or never be polled again. Without one it ends at once.
     tokio::spawn(async move {
         while let Some((cmd, _)) = rx.recv().await {
             W::refuse(cmd);
@@ -457,14 +460,26 @@ mod tests {
     // Current-thread runtime: the worker has not run when the shutdown is signalled.
     #[tokio::test]
     async fn shutdown_refuses_the_commands_still_queued() {
-        let control = spawn(Counter::default(), 8);
+        // More than one poll of a task may take off a channel.
+        const QUEUED: usize = 1_000;
+        let control = spawn(Counter::default(), QUEUED);
         let handle = control.handle();
-        let (tx, rx) = oneshot::channel();
-        handle.send(CounterCmd::Get(tx)).await.unwrap();
+        let mut answers = Vec::new();
+        for _ in 0..QUEUED {
+            let (tx, rx) = oneshot::channel();
+            let command = (CounterCmd::Get(tx), Span::none());
+            // Not awaited, so the worker has started none of them.
+            assert!(handle.tx.try_send(command).is_ok());
+            answers.push(rx);
+        }
 
         control.shutdown().await.unwrap();
 
-        assert_eq!(rx.await.expect("a queued command is answered"), REFUSED);
+        // Read without a yield, so each answer came before `shutdown` returned.
+        for mut rx in answers {
+            let answer = rx.try_recv().expect("a queued command is answered");
+            assert_eq!(answer, REFUSED);
+        }
     }
 
     /// Shutdown can land after a command leaves the queue and before it runs.

@@ -342,27 +342,23 @@ fn encode_typed(
             buf.extend_from_slice(&ticks.to_le_bytes());
         }
         TypeTag::Decimal32 => {
-            let scale = pt.scale.unwrap_or(0);
-            let backing = decimal_backing_i128(value, scale, col)?;
+            let backing = decimal_backing_i128(value, pt, tag, col)?;
             let v = i32::try_from(backing).map_err(|_| enc_err(col, "Decimal32 overflow"))?;
             buf.extend_from_slice(&v.to_le_bytes());
         }
         TypeTag::Decimal64 => {
-            let scale = pt.scale.unwrap_or(0);
-            let backing = decimal_backing_i128(value, scale, col)?;
+            let backing = decimal_backing_i128(value, pt, tag, col)?;
             let v = i64::try_from(backing).map_err(|_| enc_err(col, "Decimal64 overflow"))?;
             buf.extend_from_slice(&v.to_le_bytes());
         }
         TypeTag::Decimal128 => {
-            let scale = pt.scale.unwrap_or(0);
-            let backing = decimal_backing_i128(value, scale, col)?;
+            let backing = decimal_backing_i128(value, pt, tag, col)?;
             buf.extend_from_slice(&backing.to_le_bytes());
         }
         TypeTag::Decimal256 => {
             // The backing is 256-bit signed, but this encoder scales through
             // i128, so anything past i128 is rejected rather than wrapped.
-            let scale = pt.scale.unwrap_or(0);
-            let backing = decimal_backing_i128(value, scale, col)?;
+            let backing = decimal_backing_i128(value, pt, tag, col)?;
             buf.extend_from_slice(&i128_to_i256_le(backing));
         }
         TypeTag::UUID => encode_uuid(value, col, buf)?,
@@ -443,7 +439,9 @@ fn write_default(pt: &ParsedType, col: &str, buf: &mut Vec<u8>) -> Result<(), Dy
         TypeTag::Enum8 | TypeTag::Enum16 => {
             let lowest = enum_members(&pt.raw).into_iter().map(|(_, n)| n).min();
             let lowest = lowest.ok_or_else(|| enc_err(col, "enum type declares no members"))?;
-            return encode_typed(&Value::from(lowest), pt, col, buf);
+            let width = pt.fixed_byte_size().unwrap_or(1);
+            buf.extend_from_slice(&lowest.to_le_bytes()[..width]);
+            return Ok(());
         }
         TypeTag::Variant | TypeTag::Dynamic | TypeTag::Unknown => {
             return Err(unsupported(col, pt));
@@ -648,19 +646,39 @@ fn decimal_tag_for_precision(precision: u8) -> TypeTag {
 }
 
 /// Compute the backing integer for a `Decimal(P, S)` by scaling the value by
-/// `10^scale`. The concrete width is applied by the caller.
+/// `10^scale`. The concrete width is applied by the caller, and a value with
+/// more than P digits is an error, because the server stores it unchecked.
 ///
 /// Scaling runs on the decimal TEXT, in i128, so a `Decimal128(38, 10)` keeps
 /// all 38 digits, where f64 holds 15-17. A JSON number is stringified first,
 /// because serde_json's `Display` is the shortest text that round-trips it.
-fn decimal_backing_i128(value: &Value, scale: u8, col: &str) -> Result<i128, DynamicError> {
+fn decimal_backing_i128(
+    value: &Value,
+    pt: &ParsedType,
+    tag: TypeTag,
+    col: &str,
+) -> Result<i128, DynamicError> {
     let text: Cow<'_, str> = match value {
         Value::Number(n) => Cow::Owned(n.to_string()),
         Value::String(s) => Cow::Borrowed(s.trim()),
         Value::Bool(b) => Cow::Borrowed(if *b { "1" } else { "0" }),
         _ => return Err(enc_err(col, "expected decimal number")),
     };
-    decimal_from_text(&text, scale).map_err(|m| enc_err(col, m))
+    let backing = decimal_from_text(&text, pt.scale.unwrap_or(0)).map_err(|m| enc_err(col, m))?;
+    // `Decimal64(S)` and its siblings declare no precision and hold all of theirs.
+    let precision = pt.precision.unwrap_or(match tag {
+        TypeTag::Decimal32 => 9,
+        TypeTag::Decimal64 => 18,
+        TypeTag::Decimal128 => 38,
+        _ => 76,
+    });
+    // 10^39 is past `u128`, and so past every backing value there is.
+    match 10u128.checked_pow(u32::from(precision)) {
+        Some(limit) if backing.unsigned_abs() >= limit => {
+            Err(enc_err(col, "more digits than the decimal's precision"))
+        }
+        _ => Ok(backing),
+    }
 }
 
 /// Past this many integer digits a scaled value cannot fit i128, which holds
@@ -940,13 +958,30 @@ fn enum_members(type_str: &str) -> Vec<(String, i64)> {
 // UUID / IP
 // ---------------------------------------------------------------------------
 
+/// The 32 hex digits of a UUID written `8-4-4-4-12` or without hyphens, bare or
+/// in braces. `None` for any other text: skipping a stray character could give
+/// another valid UUID.
+fn uuid_digits(text: &str) -> Option<String> {
+    let bare = text
+        .strip_prefix('{')
+        .and_then(|t| t.strip_suffix('}'))
+        .unwrap_or(text);
+    let hex = if bare.len() == 36 {
+        let groups: Vec<&str> = bare.split('-').collect();
+        groups
+            .iter()
+            .map(|g| g.len())
+            .eq([8, 4, 4, 4, 12])
+            .then(|| groups.concat())?
+    } else {
+        bare.to_string()
+    };
+    (hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
 fn encode_uuid(value: &Value, col: &str, buf: &mut Vec<u8>) -> Result<(), DynamicError> {
-    let s = value_to_str(value);
-    // Accept hyphen-less hex or any punctuation by keeping only hex digits.
-    let hex: String = s.chars().filter(char::is_ascii_hexdigit).collect();
-    if hex.len() != 32 {
-        return Err(enc_err(col, "invalid UUID length"));
-    }
+    let text = value_to_str(value);
+    let hex = uuid_digits(text.trim()).ok_or_else(|| enc_err(col, "invalid UUID"))?;
     // ClickHouse RowBinary UUID: two little-endian u64, high word first.
     let high = u64::from_str_radix(&hex[..16], 16).map_err(|_| enc_err(col, "invalid UUID hex"))?;
     let low = u64::from_str_radix(&hex[16..], 16).map_err(|_| enc_err(col, "invalid UUID hex"))?;
@@ -1439,6 +1474,61 @@ mod tests {
             &[("id", "UUID")],
         );
         assert_eq!(with, without);
+    }
+
+    /// A letter lost or added is an error, never the UUID its hex digits spell.
+    #[test]
+    fn malformed_uuid_text_is_an_error() {
+        const GOOD: &str = "12345678-1234-5678-1234-567812345678";
+        let encode = |text: &str| {
+            DynamicRow::new(
+                &object_of(json!({ "id": text })),
+                &columns_of(&[("id", "UUID")]),
+            )
+            .encode()
+        };
+        let good = encode(GOOD).unwrap();
+        assert_eq!(encode(&format!("{{{GOOD}}}")).unwrap(), good);
+        for text in [
+            "",
+            "12345678-1234-5678-1234-56781234567",
+            "x12345678-1234-5678-1234-567812345678",
+            "12345678-1234-5678-1234-567812345678 or so",
+            "12345678-1234-5678-1234-56781234567g",
+            "1234-56781234-5678-1234-567812345678",
+            "12345678_1234_5678_1234_567812345678",
+            "123456781234567812345678123456781",
+        ] {
+            assert!(
+                matches!(encode(text), Err(DynamicError::EncodingError { .. })),
+                "{text:?}"
+            );
+        }
+    }
+
+    /// The server stores a backing value past the precision unchecked, so the
+    /// encoder is the check.
+    #[test]
+    fn a_decimal_past_its_precision_is_an_error() {
+        for (ty, fits, past) in [
+            ("Decimal(5, 2)", "999.99", "1000.00"),
+            ("Decimal(5, 2)", "-999.99", "-1000"),
+            ("Decimal(5, 2)", "999.994", "999.995"),
+            ("Decimal32(2)", "9999999.99", "10000000"),
+            ("Decimal64(0)", "999999999999999999", "1000000000000000000"),
+            (
+                "Decimal(38, 0)",
+                "99999999999999999999999999999999999999",
+                "100000000000000000000000000000000000000",
+            ),
+        ] {
+            let encode = |text: &str| {
+                DynamicRow::new(&object_of(json!({ "v": text })), &columns_of(&[("v", ty)]))
+                    .encode()
+            };
+            assert!(encode(fits).is_ok(), "{ty} {fits}");
+            assert!(encode(past).is_err(), "{ty} {past}");
+        }
     }
 
     #[test]

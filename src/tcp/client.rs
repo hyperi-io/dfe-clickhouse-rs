@@ -364,7 +364,9 @@ impl TcpClient {
         .await
     }
 
-    /// Open a streaming SELECT, yielding decoded Native blocks.
+    /// Stream a statement's rows as decoded Native blocks. The retry policy
+    /// covers only a statement that never left the client, because one that
+    /// writes must not run twice.
     ///
     /// Read columns by name off each [`crate::native::DecodedBlock`]. There is
     /// no row-typed `fetch::<T>()`, because upstream's RowBinary deserialiser
