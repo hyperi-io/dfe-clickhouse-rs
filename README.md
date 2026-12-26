@@ -3,8 +3,8 @@
 <!-- BADGES:START -->
 [![Build Status](https://github.com/hyperi-io/dfe-clickhouse-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/hyperi-io/dfe-clickhouse-rs/actions)
 [![Crates.io](https://img.shields.io/crates/v/dfe-clickhouse?logo=rust)](https://crates.io/crates/dfe-clickhouse)
+[![Licence](https://img.shields.io/github/license/hyperi-io/dfe-clickhouse-rs)](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/LICENSE)
 [![docs.rs](https://img.shields.io/docsrs/dfe-clickhouse?logo=rust)](https://docs.rs/dfe-clickhouse)
-[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/LICENSE)
 <!-- BADGES:END -->
 
 HyperI extensions for the official ClickHouse Rust client: TCP transport, dynamic inserts, unified client.
