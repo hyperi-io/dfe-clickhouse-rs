@@ -3,6 +3,13 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [0.1.14](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.13...v0.1.14) (2026-12-26)
+
+### Bug Fixes
+
+* answer commands left queued at connection shutdown ([6d48cfd](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/6d48cfdbaa089a4ceb16f2c96828839895315299))
+* keep good rows when a dynamic insert fails ([3f8848b](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/3f8848b8125c950e09577ed31b9bc5b89cfd656c))
+
 ## [0.1.13](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.12...v0.1.13) (2026-12-24)
 
 ### Bug Fixes
