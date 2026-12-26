@@ -410,8 +410,7 @@ mod tests {
     fn worker_control_and_handle_are_send_sync() {
         // Compile-time only: if `WorkerControl<C>` / `WorkerHandle<C>`
         // stop being `Send + Sync` for a normal `Send + 'static`
-        // command type, this test stops compiling. See `rust.md`
-        // "Send + Sync Discipline".
+        // command type, this test stops compiling.
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WorkerControl<()>>();
         assert_send_sync::<WorkerHandle<()>>();

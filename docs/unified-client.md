@@ -1,6 +1,6 @@
 # Unified client: one entry point over two transports
 
-Why this design exists, for anyone weighing it for upstream. The code is in `src/unified.rs`. The argument comes first, then how to open an insert and what to do when one fails.
+Why this design exists, for anyone weighing it for upstream. The code is in `src/unified.rs`.
 
 `clickhouse::Client` speaks HTTP and nothing else. A native-TCP client is a
 separate type with no shared interface, so a consumer that picks its transport
@@ -97,14 +97,18 @@ What each variant means, over either transport:
 |---|---|---|
 | `SchemaFetch` | The schema read failed | yes |
 | `EmptySchema` | No such table, or no grant on it | yes |
-| `SchemaMismatch` | The table no longer matches the cached schema | yes |
-| `Transport` | The connection or the server failed, not the rows | yes |
+| `SchemaMismatch` | The table is gone or no longer matches the cached schema | yes |
+| `Transport` | The connection, the login or the server failed, not the rows | yes |
 | `UnsupportedType` | The encoder can't write the column's type | no |
 | `EncodingError` | The encoder or the server rejected a value | no |
 
-`Transport` covers a connection that never opens or breaks part-way, a timeout, a proxy's error page, a rejected login and a missing grant. A connection can fail to open on an unreachable server, an unreadable CA file or a rejected certificate. After a `Transport` failure the server may have stored the rows, so a retry is at-least-once ([deduplication](insert-formats.md#defaulted-columns-split-a-batch-into-inserts)).
+`Transport` covers a connection that never opens or breaks part-way, a timeout, a proxy's error page, a rejected login, a missing grant, and a server that can't take rows, such as a full disk or a memory limit. A server code this crate doesn't know is one too, so it never reads as bad rows. A connection can fail to open on an unreachable server, an unreadable CA file or a rejected certificate. After a `Transport` failure the server may have stored the rows, so a retry is at-least-once ([deduplication](insert-formats.md#defaulted-columns-split-a-batch-into-inserts)).
 
-`Error::server_code` and `DynamicError::server_code` return the server's exception code on either transport. `Error::is_retriable_code` lists the codes this crate retries on any call. An insert also retries login and grant failures, which that list leaves out.
+`Error::server_code` and `DynamicError::server_code` return the server's exception code on either transport. The crate never retries an insert, so the caller does, with the whole batch. `DynamicError::is_retriable` says whether the same rows may land on another attempt. It covers more than `Error::is_retriable_code`, which leaves out the codes someone has to act on: a rejected login, a missing grant, a full disk (243) or a dropped table (60). Back off between attempts, and alert on those.
+
+Two codes can be about the table or a value: 117 (`INCORRECT_DATA`) and 70 (`CANNOT_CONVERT_TYPE`). Both are `SchemaMismatch`, so [compare the schemas](#refreshing-a-cached-schema) before a second attempt.
+
+An insert that has lost rows is finished. Each later call on it, `end()` included, returns the first failure again with its class and code.
 
 ## Timeouts
 

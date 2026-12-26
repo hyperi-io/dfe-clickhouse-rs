@@ -3,12 +3,8 @@
 //! Pairs with `crate::tcp::connection_actor::ConnectionCmd::ExecuteStream`.
 //!
 //! [`TcpRawCursor`] yields whole [`DecodedBlock`]s one at a time; callers
-//! walk the columnar container themselves, with no row-serde bridge.
-//!
-//! A per-row deserialising cursor that bridges to the upstream
-//! `crate::Row` trait needs a transpose pass from the column-oriented
-//! [`DecodedBlock`] back to per-row RowBinary, so it lands with its
-//! implementation rather than as an always-erroring placeholder.
+//! read columns by name off each one. Rows can't be deserialised through
+//! upstream's `Row` trait.
 //!
 //! # Cancel-on-drop
 //!

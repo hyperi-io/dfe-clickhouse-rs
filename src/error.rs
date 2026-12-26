@@ -269,8 +269,7 @@ impl Error {
             290 |
             // UNKNOWN_STATUS_OF_INSERT (the "did my INSERT land?"
             // ambiguity code -- documented mitigation is retry with
-            // an insert_deduplication_token, which the
-            // batch_isolation token variant ships)
+            // an insert_deduplication_token)
             319 |
             // RECEIVED_ERROR_TOO_MANY_REQUESTS (server proxied a 429
             // from a downstream resource -- S3, Kafka, HTTP storage)

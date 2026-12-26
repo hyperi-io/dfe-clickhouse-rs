@@ -385,8 +385,6 @@ mod tests {
         let refusing = refusing.to_string();
 
         let pool = pool_of(refusing, 1);
-        // `TcpInsertSession` is not `Debug`, so match rather than
-        // `expect_err`.
         // let-else, not `expect_err`: `TcpInsertSession` is not `Debug`.
         let Err(err) = insert_native_via_pool(&pool, "q", "INSERT INTO t FORMAT Native", &[]).await
         else {

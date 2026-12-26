@@ -74,7 +74,7 @@ semantic-release sets the version from the commit messages, so never edit a vers
 
 ### What this is
 
-Extensions to the official ClickHouse Rust client, in a separate crate that depends on the published `clickhouse` release. It adds a native TCP transport and runtime-schema inserts, with one client over either transport. The SQL it writes itself is its INSERTs, the read of `system.columns` and `system.tables`, `SELECT 1` and `KILL QUERY`, so it creates no database, table, view, role or Kafka topic. [docs/architecture.md](docs/architecture.md) is the design.
+Extensions to the official ClickHouse Rust client, in a separate crate that depends on the published `clickhouse` release. It adds a native TCP transport and runtime-schema inserts, with one client over either transport. Not a fork, not a rewrite, not a chart, not a schema tool. The SQL it writes itself is its INSERTs, the read of `system.columns` and `system.tables`, `SELECT 1` and `KILL QUERY`, so it creates no database, table, view, role or Kafka topic. [docs/architecture.md](docs/architecture.md) is the design.
 
 ### Where things live
 
@@ -111,7 +111,7 @@ Three ways a passing run misleads:
 
 | Don't | Do | Why |
 |---|---|---|
-| Trust a unit test on a wire format | Add a row to `tests/wire_docker.rs` | The sparse kind-stack bug sat in code the unit tests ran without complaint, because the fixtures and the decoder were written from the same wrong reading of the spec. A server writing the bytes caught it (`0ee6201`, `docs/coverage.md`) |
+| Trust a unit test on a wire format | Add a row to `tests/wire_docker.rs` | A fixture written from the same wrong reading of the spec as the decoder agrees with it. A server writing the bytes doesn't (`docs/coverage.md`) |
 | Raise the advertised protocol revision on its own | Consume the fields the higher gates add, in the handshake and in Progress and ProfileInfo | `88137d3` advertised 54473 and stalled against a server until `64baef4` and `aae05d3` read the added fields |
 | Add `#[ignore]` to a test in `tests/wire_docker.rs` | Leave it running and let it skip when there is no container runtime | CI runs the `core` test tier, which skips ignored tests, so an ignored test in that file is one CI never runs (`tests/wire_docker.rs:16`) |
 | Assume the default feature set is linted | Run `make check-features`, and lint the sets by hand | A lint ratchet macro hid 64 warnings until `66b271f` retired it, and `d49c721` then linted the sets nobody was linting |

@@ -346,7 +346,6 @@ mod tests {
         sock.flush().await.unwrap();
     }
 
-    /// The same two columns as a `format=Native` HTTP body.
     /// The body a server writes for `FORMAT Native` once the request carries
     /// `client_protocol_version`: block info, the counts, then each column
     /// with its custom-serialization flag. Byte-for-byte what the TCP Data

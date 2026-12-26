@@ -11,8 +11,8 @@
 
 //! Schema reflection for dynamic inserts.
 //!
-//! Fetches column definitions from `system.columns`, over HTTP or the native
-//! protocol, and caches them with a TTL. Each column's parsed type (carried on
+//! Fetches column definitions from `system.columns` and the table's comment from
+//! `system.tables`, over HTTP or the native protocol, and caches them with a TTL. Each column's parsed type (carried on
 //! [`ColumnDef`]) drives the runtime RowBinary encoding in [`super::encode`].
 
 use std::collections::HashMap;
@@ -189,7 +189,7 @@ fn schema_from_system_columns(
     Ok(Arc::new(schema))
 }
 
-/// Fetch a table's schema from `system.columns` over HTTP, failing with
+/// Fetch a table's schema over HTTP, failing with
 /// [`crate::Error::TimedOut`] once `bound` passes.
 ///
 /// Columns come back in declaration order. Shared rather than owned, so the
@@ -221,7 +221,7 @@ pub async fn fetch_dynamic_schema(
     schema_from_system_columns(full_table, rows)
 }
 
-/// Fetch a table's schema from `system.columns` over the native protocol,
+/// Fetch a table's schema over the native protocol,
 /// failing with [`crate::Error::TimedOut`] once `bound` passes.
 ///
 /// # Errors

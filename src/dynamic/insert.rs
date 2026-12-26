@@ -17,7 +17,7 @@
 //! - HTTP -- `Client::insert_formatted_with(... FORMAT RowBinaryWithNamesAndTypes)`,
 //!   written row-wise. The header declares each column's cached type, and the
 //!   server refuses the INSERT when the table's type differs. The schema is
-//!   read from `system.columns` on the first write and cached.
+//!   read on the first write and cached.
 //! - TCP (`tcp` feature) -- `TcpClient::insert_native(... FORMAT Native)`, with
 //!   [`DynamicRow::encode_into`] rows transposed into columnar blocks by
 //!   [`crate::native::encode_columns`]. The schema block the server answers the
@@ -60,6 +60,8 @@ use crate::native::io::ClickHouseBytesWrite;
 #[cfg(feature = "tcp")]
 use crate::native::{ColumnSchema, encode_columns};
 use crate::sql;
+#[cfg(feature = "tcp")]
+use crate::tcp::connection_actor::MAX_INSERT_BLOCK_BYTES;
 #[cfg(feature = "tcp")]
 use crate::tcp::{TcpClient, TcpInsertSession};
 
@@ -262,14 +264,15 @@ struct Active {
 /// Dynamic insert for a single table.
 ///
 /// Encodes runtime-shaped `Map<String, Value>` rows to ClickHouse using a
-/// schema fetched from `system.columns`. The rows are binary on the wire, so
-/// the server parses no JSON outside a `JSON` column.
+/// schema fetched from the server. The rows are binary on the wire, so the
+/// server parses no JSON outside a `JSON` column.
 ///
 /// Rows that supply different sets of defaulted columns go out as separate
-/// INSERTs. Over HTTP each set's INSERT stays open until [`end`][Self::end].
-/// Over TCP each is committed when the next set arrives. An error can
-/// therefore follow rows already committed: retry the whole batch, which
-/// at-least-once delivery tolerates.
+/// INSERTs. Over HTTP up to four stay open until [`end`][Self::end], and a
+/// row with a further set commits the oldest first. Over TCP a row with
+/// another set commits the rows before it. So rows can be stored before `end`
+/// is called: a batch that fails or is given up on half way may be partly
+/// stored, and sending it again can store those rows twice.
 #[must_use = "a DynamicInsert must be finished with `.end().await` to commit the rows"]
 #[non_exhaustive]
 pub struct DynamicInsert {
@@ -285,14 +288,23 @@ pub struct DynamicInsert {
     /// Set while counted rows are on their way to the server, and left set by
     /// a failure or a dropped future: they may be lost, so no later call may
     /// report the batch stored.
-    lost_rows: bool,
+    lost_rows: Option<LostRows>,
     timeouts: InsertTimeouts,
     refresh: SchemaRefresh,
 }
 
+/// How an insert came to lose rows it had counted.
+enum LostRows {
+    /// A send or a commit has not returned. Seen by a later call, its future
+    /// was dropped.
+    InFlight,
+    /// A send or a commit failed with this.
+    Failed(DynamicError),
+}
+
 impl DynamicInsert {
-    /// Insert over HTTP. The schema is fetched from `system.columns` on the
-    /// first write and cached in `schema_cache`.
+    /// Insert over HTTP. The schema is fetched on the first write and cached in
+    /// `schema_cache`.
     pub fn http(
         client: Client,
         database: &str,
@@ -332,7 +344,7 @@ impl DynamicInsert {
             active: Vec::new(),
             opened: Vec::new(),
             rows_written: 0,
-            lost_rows: false,
+            lost_rows: None,
             timeouts: InsertTimeouts::default(),
             refresh: SchemaRefresh::default(),
         }
@@ -366,7 +378,7 @@ impl DynamicInsert {
         full_name(&self.database, &self.table)
     }
 
-    /// Load the schema (from cache, else `system.columns`) if not already held.
+    /// Load the schema (from cache, else the server) if not already held.
     async fn ensure_schema(&mut self) -> Result<(), DynamicError> {
         if self.schema.is_some() {
             return Ok(());
@@ -565,9 +577,9 @@ impl DynamicInsert {
     ///
     /// A row the encoder refuses leaves the insert as it was. A chunk or an
     /// INSERT that fails takes rows already counted with it, so every later
-    /// call, [`end`][Self::end] included, fails with
-    /// [`DynamicError::Transport`]: send the whole batch again. So does a
-    /// write whose future is dropped while it sends or commits.
+    /// call, [`end`][Self::end] included, fails with the same error. After a
+    /// write whose future is dropped while it sends or commits, every later
+    /// call fails with [`DynamicError::Transport`], and the rows may be stored.
     pub async fn write_map(&mut self, row: &Map<String, Value>) -> Result<(), DynamicError> {
         self.write(row, &[], None).await
     }
@@ -601,14 +613,17 @@ impl DynamicInsert {
 
     /// Fail once rows this insert counted may be lost.
     fn intact(&self) -> Result<(), DynamicError> {
-        if self.lost_rows {
-            let why = "an earlier failure cost this insert some of its rows; send the batch again";
-            return Err(transport(
-                &self.full_table(),
-                crate::Error::Transient(why.into()),
-            ));
+        match &self.lost_rows {
+            None => Ok(()),
+            Some(LostRows::Failed(e)) => Err(e.again()),
+            Some(LostRows::InFlight) => {
+                let why = "a write was dropped before the server answered, its rows may be stored";
+                Err(transport(
+                    &self.full_table(),
+                    crate::Error::Transient(why.into()),
+                ))
+            }
         }
-        Ok(())
     }
 
     async fn write_row(
@@ -633,9 +648,9 @@ impl DynamicInsert {
             // every row's `write_map` future to match.
             if self.active.len() >= self.max_open() {
                 let oldest = self.active.remove(0);
-                self.lost_rows = true;
+                self.lost_rows = Some(LostRows::InFlight);
                 Box::pin(self.commit_one(oldest)).await?;
-                self.lost_rows = false;
+                self.lost_rows = None;
             }
             Box::pin(self.open(row, raw_names)).await?;
             self.active.len() - 1
@@ -677,9 +692,9 @@ impl DynamicInsert {
             }
         };
         if full {
-            *lost_rows = true;
+            *lost_rows = Some(LostRows::InFlight);
             sink.send(&full_name(database, table)).await?;
-            *lost_rows = false;
+            *lost_rows = None;
         }
         self.rows_written += 1;
         Ok(())
@@ -688,12 +703,12 @@ impl DynamicInsert {
     /// Flush and finalise the INSERTs, returning the number of rows written.
     ///
     /// On a schema-mismatch error the cached schema is invalidated so the next
-    /// insert re-fetches from `system.columns`.
+    /// insert re-fetches it.
     ///
     /// # Errors
     ///
-    /// Returns [`DynamicError`] if the server rejects the insert, or if an
-    /// earlier write failed and lost rows. After a retriable one the rows may
+    /// Returns [`DynamicError`] if the server rejects the insert, or the error
+    /// of an earlier write that lost rows. After a retriable one the rows may
     /// be stored, so a retry can store them twice, and the same goes for
     /// dropping this future before it ends.
     pub async fn end(mut self) -> Result<u64, DynamicError> {
@@ -731,10 +746,12 @@ impl DynamicInsert {
         ended.map_err(|e| classify_error(&full, e))
     }
 
-    /// Pass `outcome` through, dropping the open INSERTs once rows are lost and
-    /// the cached schema when the server rejected the rows as drift from it.
+    /// Pass `outcome` through. A failure that lost rows is kept for later calls
+    /// and drops the open INSERTs, and one that is schema drift drops the cached
+    /// schema.
     fn after(&mut self, outcome: Result<(), DynamicError>) -> Result<(), DynamicError> {
-        if self.lost_rows {
+        if let (Some(lost), Err(e)) = (&mut self.lost_rows, &outcome) {
+            *lost = LostRows::Failed(e.again());
             for active in self.active.drain(..) {
                 active.sink.abandon();
             }
@@ -817,11 +834,23 @@ async fn send_block(
     }
     let bytes = encode_columns(&block.rows, native, session.server_revision)
         .map_err(|e| unencodable(&e))?;
+    check_block_size(bytes.len())?;
     let rows = block.rows.len() as u64;
     block.recycle();
     within(bound, session.send_block(bytes, native.len() as u64, rows))
         .await
         .map_err(|e| classify_error(full_table, e))
+}
+
+/// Refuse a block past the connection's cap. A block is sent at 1 MiB of rows,
+/// so only a row that is itself near the cap makes one.
+#[cfg(feature = "tcp")]
+fn check_block_size(bytes: usize) -> Result<(), DynamicError> {
+    if bytes > MAX_INSERT_BLOCK_BYTES {
+        let why = format!("a block of {bytes} bytes is over the {MAX_INSERT_BLOCK_BYTES} byte cap");
+        return Err(enc_err("", &why));
+    }
+    Ok(())
 }
 
 /// Whether an INSERT may name `column`. The server computes `MATERIALIZED`
@@ -922,38 +951,135 @@ fn check_server_types(
     Ok(())
 }
 
-/// ClickHouse error codes that say the cached schema no longer matches the
-/// table, so re-fetching it and retrying is the right response. Names are the
-/// upstream `ErrorCodes.cpp` ones.
-const SCHEMA_DRIFT_CODES: &[i32] = &[
-    6,   // CANNOT_PARSE_TEXT
-    8,   // THERE_IS_NO_COLUMN
-    16,  // NO_SUCH_COLUMN_IN_TABLE
-    26,  // CANNOT_PARSE_QUOTED_STRING
-    27,  // CANNOT_PARSE_INPUT_ASSERTION_FAILED
-    41,  // CANNOT_PARSE_DATETIME
-    44,  // ILLEGAL_COLUMN
-    47,  // UNKNOWN_IDENTIFIER
-    53,  // TYPE_MISMATCH
-    117, // INCORRECT_DATA
+/// What a server rejection of an INSERT is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The rows: the same ones are rejected every time.
+    Rows,
+    /// The table, which is not what the cached schema says it is.
+    Schema,
+    /// The login or its grants.
+    Access,
+    /// The server, or something only its operator can change.
+    Server,
+}
+
+/// Who a server's exception code says is at fault, by the names in the
+/// upstream `ErrorCodes.cpp`.
+///
+/// [`Fault::Rows`] gets a batch dead-lettered, so it lists the codes only a
+/// value can cause, and a code not listed is the server's. A code raised for
+/// both a table and a value is [`Fault::Schema`], and comparing the schemas
+/// tells the two apart.
+#[rustfmt::skip]
+const FAULTS: &[(i32, Fault)] = &[
+    (469, Fault::Rows), // VIOLATED_CONSTRAINT
+    (395, Fault::Rows), // FUNCTION_THROW_IF_VALUE_IS_NON_ZERO: a view that checks its rows
+    (349, Fault::Rows), // CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN
+    (321, Fault::Rows), // VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE
+    (691, Fault::Rows), // UNKNOWN_ELEMENT_OF_ENUM
+    (19, Fault::Rows),  // SIZE_OF_FIXED_STRING_DOESNT_MATCH
+    (407, Fault::Rows), // DECIMAL_OVERFLOW
+    (69, Fault::Rows),  // ARGUMENT_OUT_OF_BOUND
+    (190, Fault::Rows), // SIZES_OF_ARRAYS_DONT_MATCH: between the columns of one Nested
+    (128, Fault::Rows), // TOO_LARGE_ARRAY_SIZE
+    (131, Fault::Rows), // TOO_LARGE_STRING_SIZE
+
+    // Text the server could not parse. The insert is binary and its types are
+    // checked before any row, so the text is a value a view or a DEFAULT reads.
+    (6, Fault::Rows),   // CANNOT_PARSE_TEXT
+    (25, Fault::Rows),  // CANNOT_PARSE_ESCAPE_SEQUENCE
+    (26, Fault::Rows),  // CANNOT_PARSE_QUOTED_STRING
+    (27, Fault::Rows),  // CANNOT_PARSE_INPUT_ASSERTION_FAILED
+    (38, Fault::Rows),  // CANNOT_PARSE_DATE
+    (41, Fault::Rows),  // CANNOT_PARSE_DATETIME
+    (72, Fault::Rows),  // CANNOT_PARSE_NUMBER
+    (130, Fault::Rows), // CANNOT_READ_ARRAY_FROM_TEXT
+    (376, Fault::Rows), // CANNOT_PARSE_UUID
+    (441, Fault::Rows), // CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING
+    (467, Fault::Rows), // CANNOT_PARSE_BOOL
+    (563, Fault::Rows), // CANNOT_READ_MAP_FROM_TEXT
+    (621, Fault::Rows), // CANNOT_NORMALIZE_STRING
+    (632, Fault::Rows), // UNEXPECTED_DATA_AFTER_PARSED_VALUE
+    (675, Fault::Rows), // CANNOT_PARSE_IPV4
+    (676, Fault::Rows), // CANNOT_PARSE_IPV6
+    (760, Fault::Rows), // UNICODE_ERROR
+
+    (60, Fault::Schema),  // UNKNOWN_TABLE: dropped or renamed since the schema was cached
+    (81, Fault::Schema),  // UNKNOWN_DATABASE
+    (218, Fault::Schema), // TABLE_IS_DROPPED
+    (7, Fault::Schema),   // INCORRECT_NUMBER_OF_COLUMNS
+    (8, Fault::Schema),   // THERE_IS_NO_COLUMN
+    (10, Fault::Schema),  // NOT_FOUND_COLUMN_IN_BLOCK
+    (16, Fault::Schema),  // NO_SUCH_COLUMN_IN_TABLE
+    (20, Fault::Schema),  // NUMBER_OF_COLUMNS_DOESNT_MATCH
+    (44, Fault::Schema),  // ILLEGAL_COLUMN
+    (47, Fault::Schema),  // UNKNOWN_IDENTIFIER
+    (122, Fault::Schema), // INCOMPATIBLE_COLUMNS
+    (53, Fault::Schema),  // TYPE_MISMATCH
+    (70, Fault::Schema),  // CANNOT_CONVERT_TYPE: also a value a view's cast can't hold
+    (117, Fault::Schema), // INCORRECT_DATA: a changed type, or a document JSON refuses
+
+    (192, Fault::Access), // UNKNOWN_USER
+    (193, Fault::Access), // WRONG_PASSWORD
+    (194, Fault::Access), // REQUIRED_PASSWORD
+    (195, Fault::Access), // IP_ADDRESS_NOT_ALLOWED
+    (291, Fault::Access), // DATABASE_ACCESS_DENIED
+    (497, Fault::Access), // ACCESS_DENIED
+    (516, Fault::Access), // AUTHENTICATION_FAILED
+    (673, Fault::Access), // RESOURCE_ACCESS_DENIED
+    (720, Fault::Access), // USER_EXPIRED
+    (763, Fault::Access), // SESSION_REFUSED
+    (767, Fault::Access), // REQUIRED_SECOND_FACTOR
+    // The login's profile refuses the INSERT, or a setting the insert needs.
+    (164, Fault::Access), // READONLY
+    (392, Fault::Access), // QUERY_IS_PROHIBITED
+    (452, Fault::Access), // SETTING_CONSTRAINT_VIOLATION
+    (472, Fault::Access), // READONLY_SETTING
+
+    // Every code `Error::is_retriable_code` lists is the server's too.
+    (74, Fault::Server),   // CANNOT_READ_FROM_FILE_DESCRIPTOR
+    (75, Fault::Server),   // CANNOT_WRITE_TO_FILE_DESCRIPTOR
+    (76, Fault::Server),   // CANNOT_OPEN_FILE
+    (204, Fault::Server),  // CANNOT_FSYNC
+    (214, Fault::Server),  // CANNOT_STATVFS
+    (243, Fault::Server),  // NOT_ENOUGH_SPACE
+    (425, Fault::Server),  // SYSTEM_ERROR: an OS resource such as open files
+    (499, Fault::Server),  // S3_ERROR
+    (500, Fault::Server),  // AZURE_BLOB_STORAGE_ERROR
+    (231, Fault::Server),  // TOO_MANY_UNEXPECTED_DATA_PARTS
+    (246, Fault::Server),  // CORRUPTED_DATA: a stored part, not the insert
+    (415, Fault::Server),  // ALL_REPLICAS_LOST
+    (571, Fault::Server),  // DATABASE_REPLICATION_FAILED
+    (394, Fault::Server),  // QUERY_WAS_CANCELLED: the insert is still wanted
+    (735, Fault::Server),  // QUERY_WAS_CANCELLED_BY_CLIENT
+    (677, Fault::Server),  // THREAD_WAS_CANCELED
+    (216, Fault::Server),  // QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING
+    (373, Fault::Server),  // SESSION_IS_LOCKED
+    (115, Fault::Server),  // UNKNOWN_SETTING: the server is older than the setting
+    (33, Fault::Server),   // CANNOT_READ_ALL_DATA: a body cut short on the way
+    (40, Fault::Server),   // CHECKSUM_DOESNT_MATCH: a body damaged on the way
+    (271, Fault::Server),  // CANNOT_DECOMPRESS: a body damaged on the way
+    // Raised for too many causes to blame a value.
+    (36, Fault::Server),   // BAD_ARGUMENTS
+    (48, Fault::Server),   // NOT_IMPLEMENTED
+    (49, Fault::Server),   // LOGICAL_ERROR
+    (1000, Fault::Server), // POCO_EXCEPTION
+    (1001, Fault::Server), // STD_EXCEPTION
+    (1002, Fault::Server), // UNKNOWN_EXCEPTION
 ];
 
-/// ClickHouse error codes that reject the client's login or its grants. They
-/// say nothing about the rows, which land once the access is put right.
-const ACCESS_CODES: &[i32] = &[
-    192, // UNKNOWN_USER
-    193, // WRONG_PASSWORD
-    194, // REQUIRED_PASSWORD
-    195, // IP_ADDRESS_NOT_ALLOWED
-    291, // DATABASE_ACCESS_DENIED
-    497, // ACCESS_DENIED
-    516, // AUTHENTICATION_FAILED
-];
+/// Who `code` says is at fault, the server where [`FAULTS`] does not list it.
+fn fault(code: i32) -> Fault {
+    FAULTS
+        .iter()
+        .find(|(listed, _)| *listed == code)
+        .map_or(Fault::Server, |(_, fault)| *fault)
+}
 
-/// Whether a fresh attempt may succeed because nothing is wrong with the rows:
-/// a timeout, a failed connect, a connection the server dropped, a poisoned
-/// handle or a server code worth retrying. Rows are encoded in memory, so an
-/// I/O error of any kind came from the socket.
+/// Whether a failure without a code is the connection's: a timeout, a failed
+/// connect, a connection the server dropped or a poisoned handle. Rows are
+/// encoded in memory, so an I/O error of any kind came from the socket.
 fn is_transport_failure(e: &crate::Error) -> bool {
     e.is_retriable() || matches!(e, crate::Error::Other(source) if source.is::<std::io::Error>())
 }
@@ -972,60 +1098,56 @@ fn unencodable(e: &crate::Error) -> DynamicError {
     enc_err("", &e.to_string())
 }
 
-/// Classify a sink error as a transport failure (retry the batch), schema drift
-/// (the cached schema is stale) or a rejection of the rows themselves. One that
-/// is a [`DynamicError`] already keeps its class.
-///
-/// Transport comes first: a timeout, a dropped connection, a rejected login or a
-/// missing grant says nothing about the rows, and reporting it as an encoding
-/// error gets good rows dead-lettered.
+/// Classify a sink error as a rejection of the rows, as schema drift (the
+/// cached schema is stale), or as a transport failure, which is everything
+/// else. One that is a [`DynamicError`] already keeps its class.
 ///
 /// The code is read structurally wherever the error carries one, typed over TCP
-/// or the `Code: N` head of an HTTP body, so this does not become a second
-/// opinion on what the server's message wording means. The substrings are the
-/// fallback for a rejection that carries no code at all. A response with neither
-/// is not ClickHouse's, which heads every rejection with its code. A proxy sent
-/// it, and it says nothing about the rows.
+/// or the `Code: N` head of an HTTP body, and [`fault`] sorts it. ClickHouse
+/// heads every rejection with its code, so a failure without one came from the
+/// connection, a proxy or this client. It never blames the rows, and its text
+/// is read only for drift.
 fn classify_error(full_table: &str, e: impl Into<crate::Error>) -> DynamicError {
     let err = match e.into() {
         crate::Error::Dynamic(classified) => return classified,
         err => err,
     };
     let code = err.server_code();
-    if is_transport_failure(&err) || code.is_some_and(|c| ACCESS_CODES.contains(&c)) {
-        return transport(full_table, err);
-    }
-    let msg = err.to_string();
-    let mismatch = match code {
-        Some(code) => SCHEMA_DRIFT_CODES.contains(&code),
-        None => {
-            msg.contains("UNKNOWN_IDENTIFIER")
-                || msg.contains("NO_SUCH_COLUMN")
-                || msg.contains("THERE_IS_NO_COLUMN")
-                || msg.contains("TYPE_MISMATCH")
-                || msg.contains("ILLEGAL_COLUMN")
-                || msg.contains("CANNOT_PARSE")
-                || msg.contains("cannot parse")
-                || msg.contains("INCORRECT_DATA")
-                || msg.contains("incorrect data")
-        }
+    let fault = match code {
+        Some(code) => fault(code),
+        None if !is_transport_failure(&err) && says_drift(&err.to_string()) => Fault::Schema,
+        None => Fault::Server,
     };
-
-    if mismatch {
-        DynamicError::SchemaMismatch {
-            table: full_table.to_string(),
-            message: msg,
-            code,
-        }
-    } else if code.is_none() && matches!(err, crate::Error::BadResponse(_)) {
-        transport(full_table, err)
-    } else {
-        DynamicError::EncodingError {
+    match fault {
+        Fault::Rows => DynamicError::EncodingError {
             column: String::new(),
-            message: msg,
+            message: err.to_string(),
             code,
-        }
+        },
+        Fault::Schema => DynamicError::SchemaMismatch {
+            table: full_table.to_string(),
+            message: err.to_string(),
+            code,
+        },
+        Fault::Access | Fault::Server => transport(full_table, err),
     }
+}
+
+/// Whether the text of a failure without a code names schema drift.
+fn says_drift(text: &str) -> bool {
+    [
+        "UNKNOWN_IDENTIFIER",
+        "NO_SUCH_COLUMN",
+        "THERE_IS_NO_COLUMN",
+        "TYPE_MISMATCH",
+        "ILLEGAL_COLUMN",
+        "CANNOT_PARSE",
+        "cannot parse",
+        "INCORRECT_DATA",
+        "incorrect data",
+    ]
+    .iter()
+    .any(|sign| text.contains(sign))
 }
 
 #[cfg(test)]
@@ -1236,11 +1358,77 @@ mod tests {
             DynamicError::SchemaMismatch { .. }
         ));
 
+        // Text that names nothing is not evidence against the rows.
         let e = clickhouse::error::Error::Custom("network reset".into());
         assert!(matches!(
             classify_error("db.t", e),
-            DynamicError::EncodingError { .. }
+            DynamicError::Transport { .. }
         ));
+    }
+
+    /// Each code sits in the table once, and one that `is_retriable_code` lists
+    /// never blames the rows or the schema.
+    #[test]
+    fn the_fault_table_agrees_with_the_retriable_codes() {
+        for (i, (code, fault)) in FAULTS.iter().enumerate() {
+            assert!(
+                FAULTS[..i].iter().all(|(earlier, _)| earlier != code),
+                "{code} is listed twice"
+            );
+            assert!(
+                !crate::Error::is_retriable_code(*code),
+                "{code} is {fault:?} here and retriable on any call"
+            );
+        }
+    }
+
+    /// A rejection is classed by who its code says is at fault, on either
+    /// transport, and a code this crate does not know never blames the rows.
+    #[test]
+    fn classify_sorts_a_rejection_by_who_is_at_fault() {
+        let class = |e: &DynamicError| match e {
+            DynamicError::EncodingError { .. } => "rows",
+            DynamicError::SchemaMismatch { .. } => "schema",
+            DynamicError::Transport { .. } => "server",
+            _ => "other",
+        };
+        for (code, want) in [
+            (469, "rows"),
+            (6, "rows"),
+            (60, "schema"),
+            (117, "schema"),
+            (164, "server"),
+            (516, "server"),
+            (241, "server"),
+            (243, "server"),
+            (425, "server"),
+            (36, "server"),
+            (12_345, "server"),
+        ] {
+            let typed = crate::Error::ServerException {
+                code,
+                name: None,
+                message: "rejected".into(),
+                stack_trace: None,
+            };
+            let body = crate::Error::BadResponse(format!("Code: {code}. DB::Exception: rejected"));
+            for err in [typed, body] {
+                let e = classify_error("db.t", err);
+                assert_eq!(class(&e), want, "{code}: {e:?}");
+                assert_eq!(e.is_retriable(), want != "rows", "{code}: {e:?}");
+                assert_eq!(e.server_code(), Some(code), "{e:?}");
+            }
+        }
+    }
+
+    /// The connection takes a block of exactly the cap, and a larger one is
+    /// the row's fault before it is sent.
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn a_block_over_the_cap_is_a_bad_row() {
+        assert!(check_block_size(MAX_INSERT_BLOCK_BYTES).is_ok());
+        let e = check_block_size(MAX_INSERT_BLOCK_BYTES + 1).unwrap_err();
+        assert!(!e.is_retriable(), "{e:?}");
     }
 
     /// A failure that says nothing about the rows must stay retriable, or the
@@ -1272,6 +1460,7 @@ mod tests {
             ("too many parts", server(252)),
             ("rejected login", server(516)),
             ("missing grant", server(497)),
+            ("no text to go on", crate::Error::Custom("bad row".into())),
             ("no access to the database", server(291)),
             (
                 "missing grant over http",
@@ -1321,7 +1510,10 @@ mod tests {
 
         let terminal: Vec<(&str, crate::Error)> = vec![
             ("constraint", server(469)),
-            ("custom", crate::Error::Custom("bad row".into())),
+            (
+                "a value a view can't parse",
+                crate::Error::BadResponse("Code: 6. DB::Exception: Cannot parse string".into()),
+            ),
         ];
         for (what, err) in terminal {
             let classified = classify_error("db.t", err);
@@ -1334,8 +1526,8 @@ mod tests {
     }
 
     /// Rows lost in a rejected chunk, or in one whose write the caller dropped
-    /// half-way, fail the insert from there on: the insert has counted rows the
-    /// server never took.
+    /// half-way, fail the insert from there on. Every later call returns the
+    /// rejection again, or says a dropped write's rows may be stored.
     #[tokio::test]
     async fn an_http_insert_that_lost_rows_never_ends_well() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1416,10 +1608,16 @@ mod tests {
             let ended = tokio::time::timeout(Duration::from_secs(10), insert.end()).await;
             server.abort();
 
-            let retriable = |e: &DynamicError| e.is_retriable();
-            if !next.as_ref().is_err_and(retriable)
-                || !matches!(&ended, Ok(Err(e)) if e.is_retriable())
-            {
+            let right = |e: &DynamicError| {
+                if rejected {
+                    matches!(e, DynamicError::EncodingError { .. })
+                        && e.server_code() == Some(469)
+                        && !e.is_retriable()
+                } else {
+                    e.is_retriable() && e.to_string().contains("may be stored")
+                }
+            };
+            if !next.as_ref().is_err_and(right) || !matches!(&ended, Ok(Err(e)) if right(e)) {
                 wrong.push(format!(
                     "rejected {rejected}: next {next:?}, end {ended:?}, the server took {} rows",
                     taken.load(Ordering::Relaxed) / WIDE
@@ -1613,9 +1811,9 @@ mod tests {
         /// How a TCP insert loses rows before its end.
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Lost {
-            /// The server refuses the INSERT a row with a new set of defaulted
-            /// columns commits.
-            Refused,
+            /// The server refuses, with this code, the INSERT a row with a new
+            /// set of defaulted columns commits.
+            Refused(i32),
             /// The server never takes a block, past the `send` bound.
             Stalled,
             /// The caller drops the write that commits the earlier INSERT.
@@ -1624,19 +1822,21 @@ mod tests {
             DroppedBlock,
         }
 
-        /// Rows lost before the end fail later writes and the end, at once and
-        /// never as a count of stored rows.
+        /// Rows lost before the end fail later writes and the end at once, as
+        /// the failure that lost them.
         #[tokio::test]
         async fn an_insert_that_lost_rows_never_ends_well() {
             let short = Duration::from_millis(250);
             let mut wrong = Vec::new();
             for case in [
-                Lost::Refused,
+                Lost::Refused(252),
+                Lost::Refused(469),
+                Lost::Refused(60),
                 Lost::Stalled,
                 Lost::DroppedCommit,
                 Lost::DroppedBlock,
             ] {
-                let commits = matches!(case, Lost::Refused | Lost::DroppedCommit);
+                let commits = matches!(case, Lost::Refused(_) | Lost::DroppedCommit);
                 let dropped = matches!(case, Lost::DroppedCommit | Lost::DroppedBlock);
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let addr = listener.local_addr().unwrap().to_string();
@@ -1648,8 +1848,8 @@ mod tests {
                     if commits {
                         read_to_empty_block(&mut sock).await;
                     }
-                    if case == Lost::Refused {
-                        write_exception(&mut sock, 252, "too many parts").await;
+                    if let Lost::Refused(code) = case {
+                        write_exception(&mut sock, code, "refused").await;
                     }
                     std::future::pending::<()>().await;
                 });
@@ -1673,6 +1873,15 @@ mod tests {
                 } else {
                     Duration::from_secs(5)
                 };
+                let right = |e: &DynamicError| match case {
+                    Lost::Refused(code) => {
+                        e.server_code() == Some(code) && e.is_retriable() == (code != 469)
+                    }
+                    Lost::Stalled => e.is_timed_out() && e.is_retriable(),
+                    Lost::DroppedCommit | Lost::DroppedBlock => {
+                        e.is_retriable() && e.to_string().contains("may be stored")
+                    }
+                };
                 let mut lost = Ok(Ok(()));
                 for i in 0..4096 {
                     let row = if commits && i > 0 { other } else { wide };
@@ -1685,7 +1894,7 @@ mod tests {
                     Ok(outcome) => {
                         let e = outcome.expect_err("the rows are lost");
                         assert!(!dropped, "{case:?}: {e:?}");
-                        assert_eq!(e.server_code().is_some(), commits, "{e:?}");
+                        assert!(right(&e), "{case:?}: {e:?}");
                     }
                     Err(_) => assert!(dropped, "{case:?}: the insert's own bound holds"),
                 }
@@ -1694,8 +1903,8 @@ mod tests {
                 let next = tokio::time::timeout(Duration::from_secs(5), insert.write_map(other));
                 let next = next.await;
                 let ended = tokio::time::timeout(Duration::from_secs(5), insert.end()).await;
-                if !matches!(&next, Ok(Err(e)) if e.is_retriable())
-                    || !matches!(&ended, Ok(Err(e)) if e.is_retriable())
+                if !matches!(&next, Ok(Err(e)) if right(e))
+                    || !matches!(&ended, Ok(Err(e)) if right(e))
                 {
                     wrong.push(format!(
                         "{case:?}: {counted} counted, next {next:?}, end {ended:?}"

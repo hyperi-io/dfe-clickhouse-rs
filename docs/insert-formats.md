@@ -63,7 +63,9 @@ Without either check a stale schema's bytes are read as the new type: "abc" sent
 
 Neither format has a per-row default. An INSERT names the required columns and the defaulted ones its rows supply, the server fills the rest from their DEFAULT expressions, and rows that supply a different set go to another INSERT. Over HTTP up to four of those stay open at once, and a fifth set commits the oldest first. Over TCP a row that supplies a different set commits the rows so far and opens a new INSERT.
 
-So an error late in a batch can follow rows the server has committed. The INSERT that failed may be stored as well: after a `DynamicError::Transport` from a write or from `end()` the server may have committed it without its answer reaching the client. Once a send or a commit fails, every later call on that insert fails too, so it never reports rows the server didn't take. Retry the whole batch where duplicates are harmless or the table deduplicates inserts: a `ReplicatedMergeTree`, or a `MergeTree` with `non_replicated_deduplication_window` set.
+A batch given up on half way can therefore be partly stored, over either transport. Dropping the insert can't take back an INSERT that a later row committed, or blocks the server wrote from one still open.
+
+So an error late in a batch can follow rows the server has committed. The INSERT that failed may be stored as well: after a `DynamicError::Transport` from a write or from `end()` the server may have committed it without its answer reaching the client. Once a send or a commit fails, every later call on that insert returns the same error, so it never reports rows the server didn't take. Retry the whole batch where duplicates are harmless or the table deduplicates inserts: a `ReplicatedMergeTree`, or a `MergeTree` with `non_replicated_deduplication_window` set.
 
 Where the client sets `insert_deduplication_token`, each INSERT gets that token plus the defaulted columns its rows supply and a count of the earlier INSERTs with that set. The INSERTs of one batch then do not suppress each other, and a retry of the same rows in the same order, over the same transport, lands once. When a batch's rows carry more than one set of defaulted columns, HTTP and TCP group them into INSERTs differently, so a retry over the other transport can derive different tokens.
 
@@ -71,7 +73,12 @@ A row that supplies no column at all, on a table where every column has a defaul
 
 ## Where the encoder and JSONEachRow differ
 
-The server parses JSONEachRow against the table's types, so it maps a string to an `Enum8` label itself. Two coercions in `src/dynamic/encode.rs` have no JSONEachRow equivalent. An epoch number is read by its magnitude as seconds, milliseconds, microseconds or nanoseconds, where the server takes it as ticks at the column's precision: `1700000000123` lands in a `DateTime64(6)` as 1970-01-20. And an integer is checked against its column's width, where the server wraps it: 300 lands in a `UInt8` as 44.
+The server parses JSONEachRow against the table's types, so it maps a string to an `Enum8` label itself. The encoder in `src/dynamic/encode.rs` differs from the server's default settings in four ways:
+
+- An epoch number is read by its magnitude as seconds, milliseconds, microseconds or nanoseconds. The server takes it as ticks at the column's precision: `1700000000123` lands in a `DateTime64(6)` as 1970-01-20.
+- Date-time text with a zone (`2024-01-02T03:04:05Z`, or an offset) is converted to UTC. The server rejects it with code 27.
+- An integer is taken as an IPv4 address. The server rejects it with code 27.
+- An integer is checked against its column's width, where the server wraps it: 300 lands in a `UInt8` as 44.
 
 ## Native against HTTP RowBinary
 

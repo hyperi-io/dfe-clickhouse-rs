@@ -76,7 +76,7 @@ Closing them in a fork means carrying a merge against an actively developed clie
 
 The crate depends on the published `clickhouse` release and adds layers beside it. It patches and copies no upstream source, and `Cargo.toml` has no `git =`, `path =` or `[patch.crates-io]`.
 
-`ClickHouse/clickhouse-rs` can cherry-pick a file from here without a reformat, because the edition, the MSRV and `rustfmt.toml` match and the lints are upstream's plus stricter ones. The same goal puts design rationale in comments at the point of use rather than in this directory, so a cherry-picked file takes its reasoning with it.
+That choice is what keeps the code able to travel back. `ClickHouse/clickhouse-rs` can cherry-pick a file from here without a reformat, because the edition, the MSRV and `rustfmt.toml` match and the lints are upstream's plus stricter ones. The same goal puts design rationale in comments at the point of use rather than in this directory, so a cherry-picked file takes its reasoning with it.
 
 ## The layers
 
@@ -96,8 +96,7 @@ Adding to the default set later is non-breaking. Removing from it is not.
 
 ## One codec and one client over both transports
 
-`src/native/` is the middle of everything, and it is the reason the crate hangs
-together rather than being two clients in one package.
+`src/native/` encodes and decodes the Native format for both transports.
 
 A read over TCP decodes Native blocks, the one format the native protocol offers. A read over HTTP sends `client_protocol_version`, so the server writes the revision of the Native format the TCP handshake negotiates, then decodes the answer with THIS crate's codec rather than upstream's reader. So a `JSON` column reads identically over either transport, and `Variant` and `Dynamic` take the same route -- one document of text per row.
 
@@ -105,12 +104,7 @@ Inserts are binary on both sides for the same reason: RowBinaryWithNamesAndTypes
 
 `src/native/` and `src/tcp/pool.rs` are marked HOT PATH in their module docs and held to a higher coverage target than the rest, because every row this crate reads or writes goes through the first and every TCP operation acquires from the second.
 
-A dispatch enum, not a trait, puts one client over both. `UnifiedClient` is a thin enum over `clickhouse::Client` and `TcpClient`. Both
-backends stay untouched, and three client types coexist on purpose: the upstream
-client for HTTP-only work such as `JSONEachRow`, `TcpClient` for direct native
-access, and `UnifiedClient` as the entry point that dispatches at runtime.
-
-It dispatches the common subset. HTTP-only methods stay reachable through `as_http() -> Option<&clickhouse::Client>`, and native-only ones through `as_tcp()`, so a caller asks for an arm by name and gets a clear `None` from the other instead of a confusing runtime error. Another transport is a variant plus a dispatch arm in each method, and nothing in the codec knows which transport brought its bytes.
+A dispatch enum, not a trait, puts one client over both. [unified-client.md](unified-client.md#a-dispatch-enum) says what it dispatches and how a caller reaches the rest.
 
 ## Test tiers
 

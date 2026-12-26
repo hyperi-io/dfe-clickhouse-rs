@@ -366,9 +366,9 @@ impl TcpClient {
 
     /// Open a streaming SELECT, yielding decoded Native blocks.
     ///
-    /// Row-typed `fetch::<T>()` needs upstream's `pub(crate)` RowBinary
-    /// deserialiser and is not available yet; read columns by name off
-    /// each [`crate::native::DecodedBlock`] instead.
+    /// Read columns by name off each [`crate::native::DecodedBlock`]. There is
+    /// no row-typed `fetch::<T>()`, because upstream's RowBinary deserialiser
+    /// is private to it.
     ///
     /// # Errors
     ///

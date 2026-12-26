@@ -113,7 +113,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// every other command on that connection, so blocks past this cap are
 /// rejected rather than transmitted. The server's `max_insert_block_size`
 /// default of 1M rows sits far below this ceiling at any sane row width.
-const MAX_INSERT_BLOCK_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_INSERT_BLOCK_BYTES: usize = 512 * 1024 * 1024;
 
 /// Runtime state of the actor. `Idle` post-handshake, between commands,
 /// and after FinishInsert or a surfaced Exception; `InsertActive`
@@ -477,8 +477,9 @@ impl ConnectionHandle {
     /// which a closed connection and a server that has not answered 30 s later
     /// are too.
     ///
-    /// After the last two the outcome is unknown: the INSERT may be stored, so
-    /// sending its rows again can store them twice.
+    /// After the last two, or a server exception with code 319 or 416, the
+    /// outcome is unknown: the INSERT may be stored, so sending its rows again
+    /// can store them twice.
     pub async fn finish_insert(&self) -> Result<()> {
         self.finish_insert_within(None).await
     }

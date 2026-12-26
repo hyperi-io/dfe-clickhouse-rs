@@ -44,8 +44,8 @@ use crate::tls::{SharedTls, TlsConfigSource};
 
 /// Default maximum number of pooled TCP connections per pool.
 ///
-/// Matches the existing HTTP pool default so a user switching
-/// transports keeps the same concurrency ceiling. Callers that need
+/// Matches the HTTP pool's default, so both transports have the same
+/// concurrency ceiling. Callers that need
 /// a different value tune through [`PoolConfig::max_size`] before
 /// [`build_pool`] is called.
 pub(crate) const DEFAULT_MAX_SIZE: usize = 8;
@@ -566,8 +566,6 @@ mod tests {
     use crate::tcp::connection_actor::ConnectionActor;
     use crate::tcp::protocol::{DBMS_TCP_PROTOCOL_VERSION, ServerHello};
     use crate::tcp::transport::MaybeTlsStream;
-    // `Arc`, `AtomicUsize`, `Ordering` are brought in via `super::*`
-    // (the manager now uses them for the round-robin cursor).
     use tokio::net::{TcpListener, TcpStream};
 
     /// Spin up a loopback `TcpStream` and wrap it in a
@@ -1137,9 +1135,8 @@ mod tests {
         }
     }
 
-    /// A name that will not resolve fails BEFORE the connect, on a
-    /// different branch from a refused port, and the comment there claims
-    /// one bad host must not sink the pass. That claim was never tested.
+    /// A name that will not resolve fails before the connect, on a different
+    /// branch from a refused port, and the pass goes on to the next endpoint.
     #[tokio::test]
     async fn create_fails_over_past_an_unresolvable_endpoint() {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
