@@ -958,19 +958,15 @@ enum Fault {
     Rows,
     /// The table, which is not what the cached schema says it is.
     Schema,
-    /// The login or its grants.
-    Access,
-    /// The server, or something only its operator can change.
-    Server,
 }
 
-/// Who a server's exception code says is at fault, by the names in the
-/// upstream `ErrorCodes.cpp`.
+/// The server exception codes that blame the rows or the schema, by the names
+/// in the upstream `ErrorCodes.cpp`. A code not listed is the server's or the
+/// login's.
 ///
 /// [`Fault::Rows`] gets a batch dead-lettered, so it lists the codes only a
-/// value can cause, and a code not listed is the server's. A code raised for
-/// both a table and a value is [`Fault::Schema`], and comparing the schemas
-/// tells the two apart.
+/// value can cause. A code raised for both a table and a value is
+/// [`Fault::Schema`], and comparing the schemas tells the two apart.
 #[rustfmt::skip]
 const FAULTS: &[(i32, Fault)] = &[
     (469, Fault::Rows), // VIOLATED_CONSTRAINT
@@ -1019,62 +1015,13 @@ const FAULTS: &[(i32, Fault)] = &[
     (53, Fault::Schema),  // TYPE_MISMATCH
     (70, Fault::Schema),  // CANNOT_CONVERT_TYPE: also a value a view's cast can't hold
     (117, Fault::Schema), // INCORRECT_DATA: a changed type, or a document JSON refuses
-
-    (192, Fault::Access), // UNKNOWN_USER
-    (193, Fault::Access), // WRONG_PASSWORD
-    (194, Fault::Access), // REQUIRED_PASSWORD
-    (195, Fault::Access), // IP_ADDRESS_NOT_ALLOWED
-    (291, Fault::Access), // DATABASE_ACCESS_DENIED
-    (497, Fault::Access), // ACCESS_DENIED
-    (516, Fault::Access), // AUTHENTICATION_FAILED
-    (673, Fault::Access), // RESOURCE_ACCESS_DENIED
-    (720, Fault::Access), // USER_EXPIRED
-    (763, Fault::Access), // SESSION_REFUSED
-    (767, Fault::Access), // REQUIRED_SECOND_FACTOR
-    // The login's profile refuses the INSERT, or a setting the insert needs.
-    (164, Fault::Access), // READONLY
-    (392, Fault::Access), // QUERY_IS_PROHIBITED
-    (452, Fault::Access), // SETTING_CONSTRAINT_VIOLATION
-    (472, Fault::Access), // READONLY_SETTING
-
-    // Every code `Error::is_retriable_code` lists is the server's too.
-    (74, Fault::Server),   // CANNOT_READ_FROM_FILE_DESCRIPTOR
-    (75, Fault::Server),   // CANNOT_WRITE_TO_FILE_DESCRIPTOR
-    (76, Fault::Server),   // CANNOT_OPEN_FILE
-    (204, Fault::Server),  // CANNOT_FSYNC
-    (214, Fault::Server),  // CANNOT_STATVFS
-    (243, Fault::Server),  // NOT_ENOUGH_SPACE
-    (425, Fault::Server),  // SYSTEM_ERROR: an OS resource such as open files
-    (499, Fault::Server),  // S3_ERROR
-    (500, Fault::Server),  // AZURE_BLOB_STORAGE_ERROR
-    (231, Fault::Server),  // TOO_MANY_UNEXPECTED_DATA_PARTS
-    (246, Fault::Server),  // CORRUPTED_DATA: a stored part, not the insert
-    (415, Fault::Server),  // ALL_REPLICAS_LOST
-    (571, Fault::Server),  // DATABASE_REPLICATION_FAILED
-    (394, Fault::Server),  // QUERY_WAS_CANCELLED: the insert is still wanted
-    (735, Fault::Server),  // QUERY_WAS_CANCELLED_BY_CLIENT
-    (677, Fault::Server),  // THREAD_WAS_CANCELED
-    (216, Fault::Server),  // QUERY_WITH_SAME_ID_IS_ALREADY_RUNNING
-    (373, Fault::Server),  // SESSION_IS_LOCKED
-    (115, Fault::Server),  // UNKNOWN_SETTING: the server is older than the setting
-    (33, Fault::Server),   // CANNOT_READ_ALL_DATA: a body cut short on the way
-    (40, Fault::Server),   // CHECKSUM_DOESNT_MATCH: a body damaged on the way
-    (271, Fault::Server),  // CANNOT_DECOMPRESS: a body damaged on the way
-    // Raised for too many causes to blame a value.
-    (36, Fault::Server),   // BAD_ARGUMENTS
-    (48, Fault::Server),   // NOT_IMPLEMENTED
-    (49, Fault::Server),   // LOGICAL_ERROR
-    (1000, Fault::Server), // POCO_EXCEPTION
-    (1001, Fault::Server), // STD_EXCEPTION
-    (1002, Fault::Server), // UNKNOWN_EXCEPTION
 ];
 
-/// Who `code` says is at fault, the server where [`FAULTS`] does not list it.
-fn fault(code: i32) -> Fault {
+fn fault(code: i32) -> Option<Fault> {
     FAULTS
         .iter()
         .find(|(listed, _)| *listed == code)
-        .map_or(Fault::Server, |(_, fault)| *fault)
+        .map(|(_, fault)| *fault)
 }
 
 /// Whether a failure without a code is the connection's: a timeout, a failed
@@ -1115,21 +1062,22 @@ fn classify_error(full_table: &str, e: impl Into<crate::Error>) -> DynamicError 
     let code = err.server_code();
     let fault = match code {
         Some(code) => fault(code),
-        None if !is_transport_failure(&err) && says_drift(&err.to_string()) => Fault::Schema,
-        None => Fault::Server,
+        None => {
+            (!is_transport_failure(&err) && says_drift(&err.to_string())).then_some(Fault::Schema)
+        }
     };
     match fault {
-        Fault::Rows => DynamicError::EncodingError {
+        Some(Fault::Rows) => DynamicError::EncodingError {
             column: String::new(),
             message: err.to_string(),
             code,
         },
-        Fault::Schema => DynamicError::SchemaMismatch {
+        Some(Fault::Schema) => DynamicError::SchemaMismatch {
             table: full_table.to_string(),
             message: err.to_string(),
             code,
         },
-        Fault::Access | Fault::Server => transport(full_table, err),
+        None => transport(full_table, err),
     }
 }
 
@@ -2128,31 +2076,84 @@ mod tests {
         }
     }
 
-    /// Every type the encoder writes has to parse as a Native block header,
-    /// or the TCP sink cannot declare the column.
+    /// Every type the encoder writes parses as a Native block header, and the
+    /// codec reads back the bytes the encoder wrote for it, value or default:
+    /// the two size a column from models of their own.
     #[cfg(feature = "tcp")]
     #[test]
-    fn native_headers_cover_every_encoder_type() {
-        let ok = [
-            ("a", "UInt64"),
-            ("b", "Nullable(String)"),
-            ("c", "LowCardinality(Nullable(String))"),
-            ("d", "Array(Int64)"),
-            ("e", "Map(String, UInt32)"),
-            ("f", "DateTime64(3, 'UTC')"),
-            ("g", "Decimal(18, 2)"),
-            ("h", "Enum8('a' = 1)"),
-            ("i", "FixedString(16)"),
-            ("j", "IPv6"),
-            ("k", "JSON"),
+    fn the_native_codec_reads_every_type_the_encoder_writes() {
+        let cases = [
+            ("String", json!("abc")),
+            ("Nullable(String)", json!("abc")),
+            ("LowCardinality(String)", json!("abc")),
+            ("LowCardinality(Nullable(String))", json!("abc")),
+            ("FixedString(5)", json!("abc")),
+            ("Bool", json!(true)),
+            ("UInt8", json!(1)),
+            ("UInt16", json!(1)),
+            ("UInt32", json!(1)),
+            ("UInt64", json!(1)),
+            ("UInt128", json!(1)),
+            ("UInt256", json!(1)),
+            ("Int8", json!(-1)),
+            ("Int16", json!(-1)),
+            ("Int32", json!(-1)),
+            ("Int64", json!(-1)),
+            ("Nullable(Int64)", json!(-1)),
+            ("Int128", json!(-1)),
+            ("Int256", json!(-1)),
+            ("Float32", json!(1.5)),
+            ("Float64", json!(1.5)),
+            ("Date", json!("2026-11-01")),
+            ("Date32", json!("2026-11-01")),
+            ("DateTime", json!("2026-11-01T08:00:00Z")),
+            ("DateTime('UTC')", json!("2026-11-01T08:00:00Z")),
+            ("DateTime64(3, 'UTC')", json!("2026-11-01T08:00:00.123Z")),
+            // Each backing width, at both of its edges.
+            ("Decimal(1, 0)", json!(1)),
+            ("Decimal(9, 2)", json!("1.25")),
+            ("Decimal(10, 2)", json!("1.25")),
+            ("Decimal(18, 2)", json!("1.25")),
+            ("Decimal(19, 2)", json!("1.25")),
+            ("Decimal(38, 2)", json!("1.25")),
+            ("Decimal(39, 2)", json!("1.25")),
+            ("Decimal(76, 2)", json!("1.25")),
+            ("UUID", json!("6f1c2e8a-0000-4000-8000-000000000001")),
+            ("IPv4", json!("192.0.2.1")),
+            ("IPv6", json!("2001:db8::1")),
+            ("Enum8('a' = 1)", json!("a")),
+            ("Enum16('a' = 1000)", json!("a")),
+            ("Point", json!([1.5, 2.5])),
+            ("Ring", json!([[1.5, 2.5]])),
+            ("LineString", json!([[1.5, 2.5]])),
+            ("Polygon", json!([[[1.5, 2.5]]])),
+            ("MultiLineString", json!([[[1.5, 2.5]]])),
+            ("MultiPolygon", json!([[[[1.5, 2.5]]]])),
+            ("JSON", json!({"a": 1})),
+            ("Array(Int64)", json!([1, 2])),
+            ("Array(Nullable(String))", json!(["a", null])),
+            ("Map(String, UInt32)", json!({"a": 1})),
+            (
+                "Map(LowCardinality(String), Array(UInt8))",
+                json!({"a": [1, 2]}),
+            ),
         ];
-        for (name, ty) in ok {
-            let headers = vec![(name.to_string(), ty.to_string())];
-            assert!(
-                ColumnSchema::from_headers(&headers).is_ok(),
-                "{ty} must parse as a Native column header"
-            );
+        let mut wrong = Vec::new();
+        for (ty, value) in cases {
+            let columns = [ColumnDef::new("v", ty)];
+            let native = ColumnSchema::from_headers(&[("v".to_string(), ty.to_string())])
+                .unwrap_or_else(|e| panic!("{ty} must parse as a Native column header: {e}"));
+            for row in [json!({ "v": value }), json!({})] {
+                let mut bytes = Vec::new();
+                DynamicRow::new(row.as_object().unwrap(), &columns)
+                    .encode_into(&mut bytes)
+                    .unwrap_or_else(|e| panic!("{ty}: {row}: {e}"));
+                if let Err(e) = encode_columns(&[bytes], &native, 0) {
+                    wrong.push(format!("{ty}: {row}: {e}"));
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
         // The encoder already writes JSON as a length-prefixed string, so the
         // block declares the column as String and the server casts it back.
