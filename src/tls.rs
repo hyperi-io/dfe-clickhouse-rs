@@ -23,10 +23,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::RootCertStore;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use tokio::sync::{Mutex, OnceCell};
+use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 
@@ -68,7 +71,9 @@ impl Default for TlsTrust {
 pub enum TlsConfigSource {
     /// A config the caller built; used as-is, nothing here inspects it.
     Explicit(Arc<rustls::ClientConfig>),
-    /// A trust description, resolved to a config by the first connection.
+    /// A trust description, resolved to a config by the first connection. It
+    /// takes rustls' default protocol versions and cipher suites, so a stricter
+    /// profile such as CNSA 2.0 needs an [`Explicit`][Self::Explicit] config.
     Trust(TlsTrust),
 }
 
@@ -82,29 +87,78 @@ impl Default for TlsConfigSource {
 #[derive(Debug, Default)]
 pub(crate) struct SharedTls {
     source: TlsConfigSource,
-    resolved: tokio::sync::OnceCell<Arc<rustls::ClientConfig>>,
+    resolved: OnceCell<Arc<rustls::ClientConfig>>,
+    /// The load in flight. A blocking read cannot be cancelled, so a caller
+    /// that gives up leaves it here for the next one, and a stalled disk holds
+    /// one thread rather than one per attempt.
+    loading: Mutex<Option<JoinHandle<Result<Arc<rustls::ClientConfig>>>>>,
 }
 
 impl SharedTls {
     pub(crate) fn new(source: TlsConfigSource) -> Self {
+        let ready = match &source {
+            TlsConfigSource::Explicit(config) => Some(Arc::clone(config)),
+            TlsConfigSource::Trust(_) => None,
+        };
         Self {
             source,
-            resolved: tokio::sync::OnceCell::new(),
+            resolved: OnceCell::new_with(ready),
+            loading: Mutex::default(),
         }
     }
 
-    /// The resolved config. The read runs on the blocking pool, and a failed
-    /// one is not kept, so the next connection reads the files again.
-    pub(crate) async fn config(&self) -> Result<Arc<rustls::ClientConfig>> {
-        self.resolved
-            .get_or_try_init(|| async {
-                let source = self.source.clone();
-                tokio::task::spawn_blocking(move || build_client_config(&source))
-                    .await
-                    .map_err(|e| Error::Custom(format!("tls: loading the trust store: {e}")))?
-            })
-            .await
-            .cloned()
+    /// The resolved config, waiting at most `bound` for it. The read runs on
+    /// the blocking pool, and a failed one is not kept, so the next connection
+    /// reads the files again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Connect`] whatever went wrong, because no connection can open
+    /// without the trust and one opened later may.
+    pub(crate) async fn config(
+        &self,
+        bound: Option<Duration>,
+    ) -> Result<Arc<rustls::ClientConfig>> {
+        let load = self.resolved.get_or_try_init(|| self.load());
+        let resolved = match bound {
+            Some(bound) => tokio::time::timeout(bound, load).await.unwrap_or_else(|_| {
+                Err(Error::Connect(format!(
+                    "tls: the trust store did not load within {bound:?}"
+                )))
+            }),
+            None => load.await,
+        };
+        resolved.cloned()
+    }
+
+    async fn load(&self) -> Result<Arc<rustls::ClientConfig>> {
+        // Held across the wait, so there is only ever one load.
+        let mut loading = self.loading.lock().await;
+        // A failure nobody waited for says how the files were then, not now.
+        let left_over = loading.as_ref().is_some_and(JoinHandle::is_finished);
+        let outcome = self.join(&mut loading).await;
+        if left_over && outcome.is_err() {
+            return self.join(&mut loading).await;
+        }
+        outcome
+    }
+
+    /// Wait for the load in `loading`, starting it if there is none.
+    async fn join(
+        &self,
+        loading: &mut Option<JoinHandle<Result<Arc<rustls::ClientConfig>>>>,
+    ) -> Result<Arc<rustls::ClientConfig>> {
+        let load = loading.get_or_insert_with(|| {
+            let source = self.source.clone();
+            tokio::task::spawn_blocking(move || build_client_config(&source))
+        });
+        let outcome = load.await;
+        *loading = None;
+        match outcome {
+            Ok(Err(Error::Custom(why))) => Err(Error::Connect(why)),
+            Ok(outcome) => outcome,
+            Err(e) => Err(Error::Connect(format!("tls: loading the trust store: {e}"))),
+        }
     }
 }
 
@@ -140,6 +194,9 @@ fn build_root_store(trust: &TlsTrust) -> Result<RootCertStore> {
             // Best-effort: an OS store that yields nothing is not fatal here,
             // because the empty-store check below is the fail-closed gate.
             let result = rustls_native_certs::load_native_certs();
+            for error in &result.errors {
+                tracing::warn!(target: "clickhouse::tls", %error, "reading the OS trust store");
+            }
             let _ = store.add_parsable_certificates(result.certs);
         }
         if trust.webpki_roots {
@@ -203,6 +260,7 @@ pub fn build_client_config(src: &TlsConfigSource) -> Result<Arc<rustls::ClientCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::task::Poll;
 
     // A syntactically valid self-signed cert (parses as a cert; never
     // verified here -- these tests check store assembly, not chains, so
@@ -313,16 +371,80 @@ mod tests {
         assert!(format!("{err}").contains("trust store is empty"), "{err}");
     }
 
-    /// A caller-built config is handed back as-is, not rebuilt from our rules.
-    #[test]
-    fn explicit_config_passes_through_unchanged() {
+    /// A load that failed after its caller left says how the file was then, so
+    /// the next caller reads it again, and one that succeeds is kept.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failure_nobody_waited_for_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        // A FIFO's read ends only once something has written to it.
+        let made = std::process::Command::new("mkfifo").arg(&ca).status();
+        assert!(made.unwrap().success(), "mkfifo");
+        let (answer, answered) = std::sync::mpsc::channel();
+        let fifo = ca.clone();
+        let writer = std::thread::spawn(move || {
+            // Bounded, so a caller with no bound fails the test rather than
+            // hanging it.
+            let _ = answered.recv_timeout(Duration::from_secs(10));
+            std::fs::write(fifo, "not a pem\n")
+        });
+        let tls = SharedTls::new(TlsConfigSource::Trust(TlsTrust {
+            extra_roots: vec![ca.clone()],
+            exclusive: true,
+            ..TlsTrust::default()
+        }));
+
+        let err = tls
+            .config(Some(Duration::from_millis(50)))
+            .await
+            .expect_err("nothing has been written");
+        assert!(err.to_string().contains("did not load within"), "{err}");
+        answer.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        let finished = async {
+            while !tls
+                .loading
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(JoinHandle::is_finished)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), finished)
+            .await
+            .expect("the abandoned load finishes");
+
+        std::fs::remove_file(&ca).unwrap();
+        std::fs::write(&ca, TEST_CA_PEM).unwrap();
+        let read = tls.config(None).await.expect("the file is good by now");
+
+        std::fs::remove_file(&ca).unwrap();
+        let kept = tls.config(None).await.expect("a loaded trust is kept");
+        assert!(Arc::ptr_eq(&read, &kept));
+    }
+
+    /// A caller-built config is handed back as-is, not rebuilt from our rules,
+    /// and with nothing to load it is there without a wait.
+    #[tokio::test]
+    async fn explicit_config_passes_through_unchanged() {
         let (_dir, path) = write_tmp("explicit.pem", TEST_CA_PEM);
         let mut roots = RootCertStore::empty();
         add_pem_file_certs(&mut roots, &path).unwrap();
         let built = build_config_with_roots(roots).unwrap();
 
-        let out = build_client_config(&TlsConfigSource::Explicit(built.clone())).unwrap();
+        let source = TlsConfigSource::Explicit(built.clone());
+        let out = build_client_config(&source).unwrap();
+        let shared = SharedTls::new(source);
+        let mut config = std::pin::pin!(shared.config(None));
+        let polled = std::future::poll_fn(|cx| Poll::Ready(config.as_mut().poll(cx))).await;
 
         assert!(Arc::ptr_eq(&built, &out));
+        let Poll::Ready(Ok(shared)) = polled else {
+            panic!("a config with nothing to load is ready at once, got {polled:?}")
+        };
+        assert!(Arc::ptr_eq(&built, &shared));
     }
 }

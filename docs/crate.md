@@ -5,8 +5,8 @@ Extensions for the official [`clickhouse`](https://crates.io/crates/clickhouse) 
 It depends on the published `clickhouse` release and changes nothing in it, so the HTTP client you use keeps working as it is. What it gives you:
 
 - The native protocol on port 9000, with TLS, a connection pool, endpoint failover and opt-in jittered retry for idempotent calls.
-- Runtime-schema inserts: hand it `serde_json::Map` rows, with no Rust struct written per table. `Tuple`, `Variant`, `Dynamic`, `BFloat16`, `Time` and `Time64` columns are rejected by name.
-- A per-table schema read from `system.columns` and cached, so rows encode straight to RowBinary or Native, never to JSONEachRow text for the server to parse.
+- Runtime-schema inserts: hand it `serde_json::Map` rows, with no Rust struct written per table. The encoder rejects `Tuple`, `Variant`, `Dynamic`, `BFloat16`, `Time`, `Time64`, `AggregateFunction` and `Interval` values by column name, and a `Map` whose key isn't a string.
+- A per-table schema read from `system.columns` and `system.tables` and cached, so rows encode straight to RowBinary or Native, never to JSONEachRow text for the server to parse.
 - Explicit per-table batches: each insert targets one table and commits on `end()`, or earlier where its rows supply different sets of defaulted columns. Over TCP the rows go as Native blocks, each sent once it holds 1 MiB or `TcpClient::DEFAULT_INSERT_BLOCK_ROWS` (1,000,000) rows.
 - Insert errors classified as transport, schema drift or bad rows. A transport failure can leave it unknown whether the rows landed, so retry only where a duplicate is harmless or deduplicated.
 - An opt-in unified client (`unified` feature): one `UnifiedClient` that runs the same queries and inserts over HTTP or native TCP, the transport chosen by configuration at runtime.
@@ -26,7 +26,7 @@ The features:
 | `unified` | `UnifiedClient` over both transports (implies `tcp`) |
 | `full` | All of the above |
 
-A `TcpClient` starts with a pool of 8 connections. It waits 30 s for a free one and allows 10 s to connect and handshake. A read fails after 300 s without a packet, and nothing is retried until `with_retry` gives it a `RetryPolicy`. `new_tls` trusts the operating system's roots and the webpki bundle.
+A `TcpClient` opens connections on demand, at most 8 at once. [`PoolConfig`](https://docs.rs/dfe-clickhouse/latest/dfe_clickhouse/tcp/pool/struct.PoolConfig.html) has that limit and the timeouts. Nothing is retried until `with_retry` gives the client a `RetryPolicy`. `new_tls` trusts the operating system's roots and the webpki bundle.
 
 ## Example
 

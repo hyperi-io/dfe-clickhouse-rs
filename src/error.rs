@@ -76,8 +76,8 @@ pub enum Error {
     #[error("transient transport failure: {0}")]
     Transient(String),
     /// A connection could not be opened: an unresolvable host, a host
-    /// that resolved to no addresses, an empty endpoint list. Typed for
-    /// the same reason as [`Error::Transient`].
+    /// that resolved to no addresses, an empty endpoint list, a TLS trust that
+    /// could not be read. Typed for the same reason as [`Error::Transient`].
     #[error("connect failed: {0}")]
     Connect(String),
     #[error("timeout expired")]
@@ -149,11 +149,14 @@ impl From<Error> for io::Error {
 
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
-        // Unwraps an `Error` this crate boxed on the way out, so a round trip
-        // through `io::Error` keeps the variant.
+        // Unwraps an `Error` this crate or upstream boxed on the way out, so a
+        // round trip through `io::Error` keeps the variant.
         match error.downcast::<Self>() {
             Ok(inner) => inner,
-            Err(other) => Self::Other(other.into()),
+            Err(other) => match other.downcast::<clickhouse::error::Error>() {
+                Ok(upstream) => upstream.into(),
+                Err(foreign) => Self::Other(foreign.into()),
+            },
         }
     }
 }
@@ -166,6 +169,11 @@ impl Error {
     /// a known set of transient server-side codes, whether the code arrived
     /// typed over TCP or as the `Code: N` head of an HTTP [`Error::BadResponse`],
     /// and the dynamic-insert failures that clear once the schema is re-read.
+    ///
+    /// A retry can repeat a write that landed. A timeout or a broken connection
+    /// loses the server's answer, and the codes 319 and 416 say the server
+    /// doesn't know either. Where a second copy matters, insert with
+    /// `insert_deduplication_token` into a table that deduplicates.
     ///
     /// Returns `false` for everything else, including unknown server codes:
     /// a caller wanting a more aggressive retry should match on the variant.
@@ -261,8 +269,7 @@ impl Error {
             290 |
             // UNKNOWN_STATUS_OF_INSERT (the "did my INSERT land?"
             // ambiguity code -- documented mitigation is retry with
-            // an insert_deduplication_token, which the
-            // batch_isolation token variant ships)
+            // an insert_deduplication_token)
             319 |
             // RECEIVED_ERROR_TOO_MANY_REQUESTS (server proxied a 429
             // from a downstream resource -- S3, Kafka, HTTP storage)
@@ -331,6 +338,13 @@ mod tests {
         // io::Error -> Error
         let orig = Error::from(io);
         assert!(matches!(orig, Error::NotEnoughData));
+
+        // Upstream boxes its own error the same way in a response body.
+        let upstream = clickhouse::error::Error::BadResponse("Code: 202".into());
+        let unboxed = Error::from(io::Error::from(upstream));
+        assert!(matches!(unboxed, Error::BadResponse(_)), "{unboxed:?}");
+        assert_eq!(unboxed.server_code(), Some(202));
+        assert!(unboxed.is_retriable());
     }
 
     #[test]

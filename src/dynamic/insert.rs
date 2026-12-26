@@ -17,7 +17,7 @@
 //! - HTTP -- `Client::insert_formatted_with(... FORMAT RowBinaryWithNamesAndTypes)`,
 //!   written row-wise. The header declares each column's cached type, and the
 //!   server refuses the INSERT when the table's type differs. The schema is
-//!   read from `system.columns` on the first write and cached.
+//!   read on the first write and cached.
 //! - TCP (`tcp` feature) -- `TcpClient::insert_native(... FORMAT Native)`, with
 //!   [`DynamicRow::encode_into`] rows transposed into columnar blocks by
 //!   [`crate::native::encode_columns`]. The schema block the server answers the
@@ -50,7 +50,7 @@ use serde_json::{Map, Value};
 use clickhouse::Client;
 use clickhouse::insert_formatted::InsertFormatted;
 
-use super::encode::{ColumnDef, DynamicRow};
+use super::encode::{ColumnDef, DynamicRow, enc_err};
 use super::error::DynamicError;
 #[cfg(feature = "tcp")]
 use super::schema::within;
@@ -60,6 +60,8 @@ use crate::native::io::ClickHouseBytesWrite;
 #[cfg(feature = "tcp")]
 use crate::native::{ColumnSchema, encode_columns};
 use crate::sql;
+#[cfg(feature = "tcp")]
+use crate::tcp::connection_actor::MAX_INSERT_BLOCK_BYTES;
 #[cfg(feature = "tcp")]
 use crate::tcp::{TcpClient, TcpInsertSession};
 
@@ -111,7 +113,8 @@ pub struct InsertTimeouts {
     /// Bound on the schema read, on opening the INSERT, and on handing over
     /// each chunk or block.
     pub send: Option<Duration>,
-    /// Bound on the server's answer once every row is sent.
+    /// Bound on the server's answer once every row is sent. Over TCP it
+    /// replaces the client's read timeout there, and `None` is 30 s.
     pub end: Option<Duration>,
 }
 
@@ -171,7 +174,36 @@ enum OpenSink {
         native: Vec<ColumnSchema>,
         /// RowBinary rows held for the next Native block.
         block: RowBlock,
+        /// Bound on handing over each block.
+        bound: Option<Duration>,
     },
+}
+
+impl OpenSink {
+    /// Hand over the rows held for the next chunk or block.
+    async fn send(&mut self, full_table: &str) -> Result<(), DynamicError> {
+        match self {
+            Self::Http { insert, chunk } | Self::HttpDefaults { insert, chunk } => {
+                send_chunk(insert, chunk, full_table).await
+            }
+            #[cfg(feature = "tcp")]
+            Self::Tcp {
+                session,
+                native,
+                block,
+                bound,
+            } => send_block(session, native, block, full_table, *bound).await,
+        }
+    }
+
+    /// Drop the INSERT uncommitted.
+    fn abandon(self) {
+        match self {
+            Self::Http { insert, .. } | Self::HttpDefaults { insert, .. } => drop(insert),
+            #[cfg(feature = "tcp")]
+            Self::Tcp { session, .. } => session.abort(),
+        }
+    }
 }
 
 /// Rows buffered for the next Native block, with the row buffers recycled
@@ -232,14 +264,15 @@ struct Active {
 /// Dynamic insert for a single table.
 ///
 /// Encodes runtime-shaped `Map<String, Value>` rows to ClickHouse using a
-/// schema fetched from `system.columns`. As simple to drive as JSONEachRow,
-/// but binary on the wire so the server skips JSON parsing.
+/// schema fetched from the server. The rows are binary on the wire, so the
+/// server parses no JSON outside a `JSON` column.
 ///
 /// Rows that supply different sets of defaulted columns go out as separate
-/// INSERTs. Over HTTP each set's INSERT stays open until [`end`][Self::end].
-/// Over TCP each is committed when the next set arrives. An error can
-/// therefore follow rows already committed: retry the whole batch, which
-/// at-least-once delivery tolerates.
+/// INSERTs. Over HTTP up to four stay open until [`end`][Self::end], and a
+/// row with a further set commits the oldest first. Over TCP a row with
+/// another set commits the rows before it. So rows can be stored before `end`
+/// is called: a batch that fails or is given up on half way may be partly
+/// stored, and sending it again can store those rows twice.
 #[must_use = "a DynamicInsert must be finished with `.end().await` to commit the rows"]
 #[non_exhaustive]
 pub struct DynamicInsert {
@@ -252,33 +285,37 @@ pub struct DynamicInsert {
     /// [`default_shape`] of every INSERT opened so far, in order.
     opened: Vec<Vec<bool>>,
     rows_written: u64,
+    /// Set while counted rows are on their way to the server, and left set by
+    /// a failure or a dropped future: they may be lost, so no later call may
+    /// report the batch stored.
+    lost_rows: Option<LostRows>,
     timeouts: InsertTimeouts,
     refresh: SchemaRefresh,
 }
 
+/// How an insert came to lose rows it had counted.
+enum LostRows {
+    /// A send or a commit has not returned. Seen by a later call, its future
+    /// was dropped.
+    InFlight,
+    /// A send or a commit failed with this.
+    Failed(DynamicError),
+}
+
 impl DynamicInsert {
-    /// Insert over HTTP. The schema is fetched from `system.columns` on the
-    /// first write and cached in `schema_cache`.
+    /// Insert over HTTP. The schema is fetched on the first write and cached in
+    /// `schema_cache`.
     pub fn http(
         client: Client,
         database: &str,
         table: &str,
         schema_cache: Arc<DynamicSchemaCache>,
     ) -> Self {
-        Self {
-            backend: Backend::Http {
-                client,
-                cache: schema_cache,
-            },
-            database: database.to_string(),
-            table: table.to_string(),
-            schema: None,
-            active: Vec::new(),
-            opened: Vec::new(),
-            rows_written: 0,
-            timeouts: InsertTimeouts::default(),
-            refresh: SchemaRefresh::default(),
-        }
+        let backend = Backend::Http {
+            client,
+            cache: schema_cache,
+        };
+        Self::new(backend, database, table, None)
     }
 
     /// Insert over the native protocol against a caller-supplied schema.
@@ -286,17 +323,28 @@ impl DynamicInsert {
     /// before opening the insert.
     #[cfg(feature = "tcp")]
     pub fn tcp(client: TcpClient, database: &str, table: &str, schema: Arc<DynamicSchema>) -> Self {
+        let backend = Backend::Tcp {
+            client,
+            cache: None,
+        };
+        Self::new(backend, database, table, Some(schema))
+    }
+
+    fn new(
+        backend: Backend,
+        database: &str,
+        table: &str,
+        schema: Option<Arc<DynamicSchema>>,
+    ) -> Self {
         Self {
-            backend: Backend::Tcp {
-                client,
-                cache: None,
-            },
+            backend,
             database: database.to_string(),
             table: table.to_string(),
-            schema: Some(schema),
+            schema,
             active: Vec::new(),
             opened: Vec::new(),
             rows_written: 0,
+            lost_rows: None,
             timeouts: InsertTimeouts::default(),
             refresh: SchemaRefresh::default(),
         }
@@ -330,7 +378,7 @@ impl DynamicInsert {
         full_name(&self.database, &self.table)
     }
 
-    /// Load the schema (from cache, else `system.columns`) if not already held.
+    /// Load the schema (from cache, else the server) if not already held.
     async fn ensure_schema(&mut self) -> Result<(), DynamicError> {
         if self.schema.is_some() {
             return Ok(());
@@ -380,11 +428,7 @@ impl DynamicInsert {
         let schema = self
             .schema
             .as_ref()
-            .ok_or_else(|| DynamicError::EncodingError {
-                column: String::new(),
-                message: "schema not available after fetch".to_string(),
-                code: None,
-            })?;
+            .ok_or_else(|| enc_err("", "schema not available after fetch"))?;
 
         let shape: Vec<bool> = default_shape(row, raw_names, schema).collect();
         let selected = select_columns(row, raw_names, schema);
@@ -401,11 +445,7 @@ impl DynamicInsert {
             selected
         };
         if columns.is_empty() {
-            return Err(DynamicError::EncodingError {
-                column: String::new(),
-                message: "no columns to insert for this row".to_string(),
-                code: None,
-            });
+            return Err(enc_err("", "no columns to insert for this row"));
         }
         let json_columns = schema.has_json_columns();
         let set: Vec<String> = schema
@@ -473,29 +513,29 @@ impl DynamicInsert {
             Backend::Tcp { client, .. } => {
                 let full = self.full_table();
                 if defaults_only {
-                    return Err(DynamicError::EncodingError {
-                        column: String::new(),
-                        message: "no columns to insert for this row".to_string(),
-                        code: None,
-                    });
+                    return Err(enc_err("", "no columns to insert for this row"));
                 }
                 let sql = format!("INSERT INTO {target} ({cols_sql}) FORMAT Native");
                 let headers: Vec<(String, String)> = columns
                     .iter()
                     .map(|c| (c.name.clone(), c.ty.raw.clone()))
                     .collect();
-                let native =
-                    ColumnSchema::from_headers(&headers).map_err(|e| classify_error(&full, e))?;
+                let native = ColumnSchema::from_headers(&headers).map_err(|e| unencodable(&e))?;
                 let token = client
                     .setting(DEDUP_TOKEN_SETTING)
                     .map(|token| split_token(token, &set, earlier));
-                // Empty query id: the server allocates one.
-                let session = within(
-                    self.timeouts.send,
-                    client.insert_native_with("", &sql, DEDUP_TOKEN_SETTING, token.as_deref()),
-                )
-                .await
-                .map_err(|e| classify_error(&full, e))?;
+                let opening = async {
+                    // No row has been sent, so whatever stops the connection
+                    // is not about the rows.
+                    let conn = client.acquire().await.map_err(|e| transport(&full, e))?;
+                    // Empty query id: the server allocates one.
+                    client
+                        .insert_native_on(conn, "", &sql, DEDUP_TOKEN_SETTING, token.as_deref())
+                        .await
+                };
+                let session = within(self.timeouts.send, opening)
+                    .await
+                    .map_err(|e| classify_error(&full, e))?;
                 if let Err(e) = check_server_types(&full, &columns, &session.server_columns) {
                     session.abort();
                     return Err(e);
@@ -504,6 +544,7 @@ impl DynamicInsert {
                     session,
                     native,
                     block: RowBlock::default(),
+                    bound: self.timeouts.send,
                 }
             }
         };
@@ -533,6 +574,12 @@ impl DynamicInsert {
     ///
     /// Returns [`DynamicError`] on schema fetch failure, an unsupported column
     /// type, an encoding failure, or a transport error.
+    ///
+    /// A row the encoder refuses leaves the insert as it was. A chunk or an
+    /// INSERT that fails takes rows already counted with it, so every later
+    /// call, [`end`][Self::end] included, fails with the same error. After a
+    /// write whose future is dropped while it sends or commits, every later
+    /// call fails with [`DynamicError::Transport`], and the rows may be stored.
     pub async fn write_map(&mut self, row: &Map<String, Value>) -> Result<(), DynamicError> {
         self.write(row, &[], None).await
     }
@@ -559,8 +606,24 @@ impl DynamicInsert {
         raw_names: &[&str],
         passthrough: Option<(&str, &[u8])>,
     ) -> Result<(), DynamicError> {
+        self.intact()?;
         let outcome = self.write_row(row, raw_names, passthrough).await;
         self.after(outcome)
+    }
+
+    /// Fail once rows this insert counted may be lost.
+    fn intact(&self) -> Result<(), DynamicError> {
+        match &self.lost_rows {
+            None => Ok(()),
+            Some(LostRows::Failed(e)) => Err(e.again()),
+            Some(LostRows::InFlight) => {
+                let why = "a write was dropped before the server answered, its rows may be stored";
+                Err(transport(
+                    &self.full_table(),
+                    crate::Error::Transient(why.into()),
+                ))
+            }
+        }
     }
 
     async fn write_row(
@@ -585,7 +648,9 @@ impl DynamicInsert {
             // every row's `write_map` future to match.
             if self.active.len() >= self.max_open() {
                 let oldest = self.active.remove(0);
+                self.lost_rows = Some(LostRows::InFlight);
                 Box::pin(self.commit_one(oldest)).await?;
+                self.lost_rows = None;
             }
             Box::pin(self.open(row, raw_names)).await?;
             self.active.len() - 1
@@ -595,16 +660,11 @@ impl DynamicInsert {
             database,
             table,
             active,
-            #[cfg(feature = "tcp")]
-            timeouts,
+            lost_rows,
             ..
         } = self;
         let Some(Active { columns, sink, .. }) = active.get_mut(index) else {
-            return Err(DynamicError::EncodingError {
-                column: String::new(),
-                message: "insert sink not initialised".to_string(),
-                code: None,
-            });
+            return Err(enc_err("", "insert sink not initialised"));
         };
 
         let dynamic_row = match passthrough {
@@ -612,41 +672,29 @@ impl DynamicInsert {
             None => DynamicRow::new(row, columns),
         };
 
-        match sink {
-            OpenSink::HttpDefaults { insert, chunk } => {
+        let full = match sink {
+            OpenSink::HttpDefaults { chunk, .. } => {
                 chunk.resize(chunk.len() + columns.len(), 1);
-                if chunk.len() >= FLUSH_BYTES {
-                    send_chunk(insert, chunk, &full_name(database, table)).await?;
-                }
+                chunk.len() >= FLUSH_BYTES
             }
-            OpenSink::Http { insert, chunk } => {
+            OpenSink::Http { chunk, .. } => {
                 let start = chunk.len();
                 if let Err(e) = dynamic_row.encode_into(chunk) {
                     chunk.truncate(start);
                     return Err(e);
                 }
-                if chunk.len() >= FLUSH_BYTES {
-                    send_chunk(insert, chunk, &full_name(database, table)).await?;
-                }
+                chunk.len() >= FLUSH_BYTES
             }
             #[cfg(feature = "tcp")]
-            OpenSink::Tcp {
-                session,
-                native,
-                block,
-            } => {
+            OpenSink::Tcp { block, .. } => {
                 block.push(&dynamic_row)?;
-                if block.is_full(TcpClient::DEFAULT_INSERT_BLOCK_ROWS) {
-                    send_block(
-                        session,
-                        native,
-                        block,
-                        &full_name(database, table),
-                        timeouts.send,
-                    )
-                    .await?;
-                }
+                block.is_full(TcpClient::DEFAULT_INSERT_BLOCK_ROWS)
             }
+        };
+        if full {
+            *lost_rows = Some(LostRows::InFlight);
+            sink.send(&full_name(database, table)).await?;
+            *lost_rows = None;
         }
         self.rows_written += 1;
         Ok(())
@@ -655,12 +703,16 @@ impl DynamicInsert {
     /// Flush and finalise the INSERTs, returning the number of rows written.
     ///
     /// On a schema-mismatch error the cached schema is invalidated so the next
-    /// insert re-fetches from `system.columns`.
+    /// insert re-fetches it.
     ///
     /// # Errors
     ///
-    /// Returns [`DynamicError`] if the server rejects the insert.
+    /// Returns [`DynamicError`] if the server rejects the insert, or the error
+    /// of an earlier write that lost rows. After a retriable one the rows may
+    /// be stored, so a retry can store them twice, and the same goes for
+    /// dropping this future before it ends.
     pub async fn end(mut self) -> Result<u64, DynamicError> {
+        self.intact()?;
         let outcome = self.commit().await;
         self.after(outcome)?;
         Ok(self.rows_written)
@@ -676,40 +728,34 @@ impl DynamicInsert {
     }
 
     /// Send what `active` holds and commit it.
-    async fn commit_one(&self, active: Active) -> Result<(), DynamicError> {
+    async fn commit_one(&self, mut active: Active) -> Result<(), DynamicError> {
         let full = self.full_table();
-        match active.sink {
-            OpenSink::Http {
-                mut insert,
-                mut chunk,
-            }
-            | OpenSink::HttpDefaults {
-                mut insert,
-                mut chunk,
-            } => {
-                send_chunk(&mut insert, &mut chunk, &full).await?;
-                insert.end().await.map_err(|e| classify_error(&full, e))
-            }
-            #[cfg(feature = "tcp")]
-            OpenSink::Tcp {
-                session,
-                native,
-                mut block,
-            } => match send_block(&session, &native, &mut block, &full, self.timeouts.send).await {
-                Ok(()) => within(self.timeouts.end, session.finish())
-                    .await
-                    .map_err(|e| classify_error(&full, e)),
-                Err(e) => {
-                    session.abort();
-                    Err(e)
-                }
-            },
+        if let Err(e) = active.sink.send(&full).await {
+            active.sink.abandon();
+            return Err(e);
         }
+        let ended = match active.sink {
+            OpenSink::Http { insert, .. } | OpenSink::HttpDefaults { insert, .. } => {
+                insert.end().await.map_err(crate::Error::from)
+            }
+            // The connection holds the one timer: a second here could drop the
+            // wait while the connection still reads the answer.
+            #[cfg(feature = "tcp")]
+            OpenSink::Tcp { session, .. } => session.finish_within(self.timeouts.end).await,
+        };
+        ended.map_err(|e| classify_error(&full, e))
     }
 
-    /// Pass `outcome` through, invalidating the cached schema when the server
-    /// rejected the rows as drift from it.
+    /// Pass `outcome` through. A failure that lost rows is kept for later calls
+    /// and drops the open INSERTs, and one that is schema drift drops the cached
+    /// schema.
     fn after(&mut self, outcome: Result<(), DynamicError>) -> Result<(), DynamicError> {
+        if let (Some(lost), Err(e)) = (&mut self.lost_rows, &outcome) {
+            *lost = LostRows::Failed(e.again());
+            for active in self.active.drain(..) {
+                active.sink.abandon();
+            }
+        }
         if self.refresh == SchemaRefresh::OnMismatch
             && let Err(DynamicError::SchemaMismatch { .. }) = &outcome
         {
@@ -787,12 +833,24 @@ async fn send_block(
         return Ok(());
     }
     let bytes = encode_columns(&block.rows, native, session.server_revision)
-        .map_err(|e| classify_error(full_table, e))?;
+        .map_err(|e| unencodable(&e))?;
+    check_block_size(bytes.len())?;
     let rows = block.rows.len() as u64;
     block.recycle();
     within(bound, session.send_block(bytes, native.len() as u64, rows))
         .await
         .map_err(|e| classify_error(full_table, e))
+}
+
+/// Refuse a block past the connection's cap. A block is sent at 1 MiB of rows,
+/// so only a row that is itself near the cap makes one.
+#[cfg(feature = "tcp")]
+fn check_block_size(bytes: usize) -> Result<(), DynamicError> {
+    if bytes > MAX_INSERT_BLOCK_BYTES {
+        let why = format!("a block of {bytes} bytes is over the {MAX_INSERT_BLOCK_BYTES} byte cap");
+        return Err(enc_err("", &why));
+    }
+    Ok(())
 }
 
 /// Whether an INSERT may name `column`. The server computes `MATERIALIZED`
@@ -893,84 +951,151 @@ fn check_server_types(
     Ok(())
 }
 
-/// ClickHouse error codes that say the cached schema no longer matches the
-/// table, so re-fetching it and retrying is the right response. Names are the
-/// upstream `ErrorCodes.cpp` ones.
-const SCHEMA_DRIFT_CODES: &[i32] = &[
-    6,   // CANNOT_PARSE_TEXT
-    8,   // THERE_IS_NO_COLUMN
-    16,  // NO_SUCH_COLUMN_IN_TABLE
-    26,  // CANNOT_PARSE_QUOTED_STRING
-    27,  // CANNOT_PARSE_INPUT_ASSERTION_FAILED
-    41,  // CANNOT_PARSE_DATETIME
-    44,  // ILLEGAL_COLUMN
-    47,  // UNKNOWN_IDENTIFIER
-    53,  // TYPE_MISMATCH
-    117, // INCORRECT_DATA
+/// What a server rejection of an INSERT is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The rows: the same ones are rejected every time.
+    Rows,
+    /// The table, which is not what the cached schema says it is.
+    Schema,
+}
+
+/// The server exception codes that blame the rows or the schema, by the names
+/// in the upstream `ErrorCodes.cpp`. A code not listed is the server's or the
+/// login's.
+///
+/// [`Fault::Rows`] gets a batch dead-lettered, so it lists the codes only a
+/// value can cause. A code raised for both a table and a value is
+/// [`Fault::Schema`], and comparing the schemas tells the two apart.
+#[rustfmt::skip]
+const FAULTS: &[(i32, Fault)] = &[
+    (469, Fault::Rows), // VIOLATED_CONSTRAINT
+    (395, Fault::Rows), // FUNCTION_THROW_IF_VALUE_IS_NON_ZERO: a view that checks its rows
+    (349, Fault::Rows), // CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN
+    (321, Fault::Rows), // VALUE_IS_OUT_OF_RANGE_OF_DATA_TYPE
+    (691, Fault::Rows), // UNKNOWN_ELEMENT_OF_ENUM
+    (19, Fault::Rows),  // SIZE_OF_FIXED_STRING_DOESNT_MATCH
+    (407, Fault::Rows), // DECIMAL_OVERFLOW
+    (69, Fault::Rows),  // ARGUMENT_OUT_OF_BOUND
+    (190, Fault::Rows), // SIZES_OF_ARRAYS_DONT_MATCH: between the columns of one Nested
+    (128, Fault::Rows), // TOO_LARGE_ARRAY_SIZE
+    (131, Fault::Rows), // TOO_LARGE_STRING_SIZE
+
+    // Text the server could not parse. The insert is binary and its types are
+    // checked before any row, so the text is a value a view or a DEFAULT reads.
+    (6, Fault::Rows),   // CANNOT_PARSE_TEXT
+    (25, Fault::Rows),  // CANNOT_PARSE_ESCAPE_SEQUENCE
+    (26, Fault::Rows),  // CANNOT_PARSE_QUOTED_STRING
+    (27, Fault::Rows),  // CANNOT_PARSE_INPUT_ASSERTION_FAILED
+    (38, Fault::Rows),  // CANNOT_PARSE_DATE
+    (41, Fault::Rows),  // CANNOT_PARSE_DATETIME
+    (72, Fault::Rows),  // CANNOT_PARSE_NUMBER
+    (130, Fault::Rows), // CANNOT_READ_ARRAY_FROM_TEXT
+    (376, Fault::Rows), // CANNOT_PARSE_UUID
+    (441, Fault::Rows), // CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING
+    (467, Fault::Rows), // CANNOT_PARSE_BOOL
+    (563, Fault::Rows), // CANNOT_READ_MAP_FROM_TEXT
+    (621, Fault::Rows), // CANNOT_NORMALIZE_STRING
+    (632, Fault::Rows), // UNEXPECTED_DATA_AFTER_PARSED_VALUE
+    (675, Fault::Rows), // CANNOT_PARSE_IPV4
+    (676, Fault::Rows), // CANNOT_PARSE_IPV6
+    (760, Fault::Rows), // UNICODE_ERROR
+
+    (60, Fault::Schema),  // UNKNOWN_TABLE: dropped or renamed since the schema was cached
+    (81, Fault::Schema),  // UNKNOWN_DATABASE
+    (218, Fault::Schema), // TABLE_IS_DROPPED
+    (7, Fault::Schema),   // INCORRECT_NUMBER_OF_COLUMNS
+    (8, Fault::Schema),   // THERE_IS_NO_COLUMN
+    (10, Fault::Schema),  // NOT_FOUND_COLUMN_IN_BLOCK
+    (16, Fault::Schema),  // NO_SUCH_COLUMN_IN_TABLE
+    (20, Fault::Schema),  // NUMBER_OF_COLUMNS_DOESNT_MATCH
+    (44, Fault::Schema),  // ILLEGAL_COLUMN
+    (47, Fault::Schema),  // UNKNOWN_IDENTIFIER
+    (122, Fault::Schema), // INCOMPATIBLE_COLUMNS
+    (53, Fault::Schema),  // TYPE_MISMATCH
+    (70, Fault::Schema),  // CANNOT_CONVERT_TYPE: also a value a view's cast can't hold
+    (117, Fault::Schema), // INCORRECT_DATA: a changed type, or a document JSON refuses
 ];
 
-/// Whether a fresh attempt may succeed because nothing is wrong with the rows:
-/// a timeout, a failed connect, a connection the server dropped, a poisoned
-/// handle or a server code worth retrying.
+fn fault(code: i32) -> Option<Fault> {
+    FAULTS
+        .iter()
+        .find(|(listed, _)| *listed == code)
+        .map(|(_, fault)| *fault)
+}
+
+/// Whether a failure without a code is the connection's: a timeout, a failed
+/// connect, a connection the server dropped or a poisoned handle. Rows are
+/// encoded in memory, so an I/O error of any kind came from the socket.
 fn is_transport_failure(e: &crate::Error) -> bool {
-    #[cfg(feature = "tcp")]
-    {
-        crate::tcp::retry::is_retriable_transport(e)
-    }
-    #[cfg(not(feature = "tcp"))]
-    {
-        e.is_retriable()
+    e.is_retriable() || matches!(e, crate::Error::Other(source) if source.is::<std::io::Error>())
+}
+
+fn transport(full_table: &str, source: crate::Error) -> DynamicError {
+    DynamicError::Transport {
+        table: full_table.to_string(),
+        source: Box::new(source),
     }
 }
 
-/// Classify a sink error as a transport failure (retry the batch), schema drift
-/// (the cached schema is stale) or a rejection of the rows themselves.
-///
-/// Transport comes first: a timeout or a dropped connection says nothing about
-/// the rows, and reporting it as an encoding error gets good rows dead-lettered.
+/// Rows or column types this crate can't put in a Native block, which no retry
+/// changes.
+#[cfg(feature = "tcp")]
+fn unencodable(e: &crate::Error) -> DynamicError {
+    enc_err("", &e.to_string())
+}
+
+/// Classify a sink error as a rejection of the rows, as schema drift (the
+/// cached schema is stale), or as a transport failure, which is everything
+/// else. One that is a [`DynamicError`] already keeps its class.
 ///
 /// The code is read structurally wherever the error carries one, typed over TCP
-/// or the `Code: N` head of an HTTP body, so this does not become a second
-/// opinion on what the server's message wording means. The substrings are the
-/// fallback for a rejection that carries no code at all, such as a proxy page.
+/// or the `Code: N` head of an HTTP body, and [`fault`] sorts it. ClickHouse
+/// heads every rejection with its code, so a failure without one came from the
+/// connection, a proxy or this client. It never blames the rows, and its text
+/// is read only for drift.
 fn classify_error(full_table: &str, e: impl Into<crate::Error>) -> DynamicError {
-    let err: crate::Error = e.into();
-    if is_transport_failure(&err) {
-        return DynamicError::Transport {
-            table: full_table.to_string(),
-            source: Box::new(err),
-        };
-    }
+    let err = match e.into() {
+        crate::Error::Dynamic(classified) => return classified,
+        err => err,
+    };
     let code = err.server_code();
-    let msg = err.to_string();
-    let mismatch = match code {
-        Some(code) => SCHEMA_DRIFT_CODES.contains(&code),
+    let fault = match code {
+        Some(code) => fault(code),
         None => {
-            msg.contains("UNKNOWN_IDENTIFIER")
-                || msg.contains("NO_SUCH_COLUMN")
-                || msg.contains("THERE_IS_NO_COLUMN")
-                || msg.contains("TYPE_MISMATCH")
-                || msg.contains("ILLEGAL_COLUMN")
-                || msg.contains("CANNOT_PARSE")
-                || msg.contains("cannot parse")
-                || msg.contains("INCORRECT_DATA")
-                || msg.contains("incorrect data")
+            (!is_transport_failure(&err) && says_drift(&err.to_string())).then_some(Fault::Schema)
         }
     };
-
-    if mismatch {
-        DynamicError::SchemaMismatch {
-            table: full_table.to_string(),
-            message: msg,
-            code,
-        }
-    } else {
-        DynamicError::EncodingError {
+    match fault {
+        Some(Fault::Rows) => DynamicError::EncodingError {
             column: String::new(),
-            message: msg,
+            message: err.to_string(),
             code,
-        }
+        },
+        Some(Fault::Schema) => DynamicError::SchemaMismatch {
+            table: full_table.to_string(),
+            message: err.to_string(),
+            code,
+        },
+        None => transport(full_table, err),
     }
+}
+
+/// Whether the text of a failure without a code names schema drift.
+fn says_drift(text: &str) -> bool {
+    [
+        "UNKNOWN_IDENTIFIER",
+        "NO_SUCH_COLUMN",
+        "THERE_IS_NO_COLUMN",
+        "TYPE_MISMATCH",
+        "ILLEGAL_COLUMN",
+        "CANNOT_PARSE",
+        "cannot parse",
+        "INCORRECT_DATA",
+        "incorrect data",
+    ]
+    .iter()
+    .any(|sign| text.contains(sign))
 }
 
 #[cfg(test)]
@@ -1181,11 +1306,77 @@ mod tests {
             DynamicError::SchemaMismatch { .. }
         ));
 
+        // Text that names nothing is not evidence against the rows.
         let e = clickhouse::error::Error::Custom("network reset".into());
         assert!(matches!(
             classify_error("db.t", e),
-            DynamicError::EncodingError { .. }
+            DynamicError::Transport { .. }
         ));
+    }
+
+    /// Each code sits in the table once, and one that `is_retriable_code` lists
+    /// never blames the rows or the schema.
+    #[test]
+    fn the_fault_table_agrees_with_the_retriable_codes() {
+        for (i, (code, fault)) in FAULTS.iter().enumerate() {
+            assert!(
+                FAULTS[..i].iter().all(|(earlier, _)| earlier != code),
+                "{code} is listed twice"
+            );
+            assert!(
+                !crate::Error::is_retriable_code(*code),
+                "{code} is {fault:?} here and retriable on any call"
+            );
+        }
+    }
+
+    /// A rejection is classed by who its code says is at fault, on either
+    /// transport, and a code this crate does not know never blames the rows.
+    #[test]
+    fn classify_sorts_a_rejection_by_who_is_at_fault() {
+        let class = |e: &DynamicError| match e {
+            DynamicError::EncodingError { .. } => "rows",
+            DynamicError::SchemaMismatch { .. } => "schema",
+            DynamicError::Transport { .. } => "server",
+            _ => "other",
+        };
+        for (code, want) in [
+            (469, "rows"),
+            (6, "rows"),
+            (60, "schema"),
+            (117, "schema"),
+            (164, "server"),
+            (516, "server"),
+            (241, "server"),
+            (243, "server"),
+            (425, "server"),
+            (36, "server"),
+            (12_345, "server"),
+        ] {
+            let typed = crate::Error::ServerException {
+                code,
+                name: None,
+                message: "rejected".into(),
+                stack_trace: None,
+            };
+            let body = crate::Error::BadResponse(format!("Code: {code}. DB::Exception: rejected"));
+            for err in [typed, body] {
+                let e = classify_error("db.t", err);
+                assert_eq!(class(&e), want, "{code}: {e:?}");
+                assert_eq!(e.is_retriable(), want != "rows", "{code}: {e:?}");
+                assert_eq!(e.server_code(), Some(code), "{e:?}");
+            }
+        }
+    }
+
+    /// The connection takes a block of exactly the cap, and a larger one is
+    /// the row's fault before it is sent.
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn a_block_over_the_cap_is_a_bad_row() {
+        assert!(check_block_size(MAX_INSERT_BLOCK_BYTES).is_ok());
+        let e = check_block_size(MAX_INSERT_BLOCK_BYTES + 1).unwrap_err();
+        assert!(!e.is_retriable(), "{e:?}");
     }
 
     /// A failure that says nothing about the rows must stay retriable, or the
@@ -1210,8 +1401,30 @@ mod tests {
             ("broken pipe", io(ErrorKind::BrokenPipe)),
             ("eof", io(ErrorKind::UnexpectedEof)),
             ("reset", io(ErrorKind::ConnectionReset)),
+            ("aborted", io(ErrorKind::ConnectionAborted)),
+            ("corrupt tls record", io(ErrorKind::InvalidData)),
+            ("blocked socket", io(ErrorKind::PermissionDenied)),
             ("memory limit", server(241)),
             ("too many parts", server(252)),
+            ("rejected login", server(516)),
+            ("missing grant", server(497)),
+            ("no text to go on", crate::Error::Custom("bad row".into())),
+            ("no access to the database", server(291)),
+            (
+                "missing grant over http",
+                crate::Error::BadResponse(
+                    "Code: 497. DB::Exception: loader: Not enough privileges. (ACCESS_DENIED)"
+                        .into(),
+                ),
+            ),
+            (
+                "rejected login over http",
+                crate::Error::BadResponse(
+                    "Code: 516. DB::Exception: loader: Authentication failed. \
+                     (AUTHENTICATION_FAILED)"
+                        .into(),
+                ),
+            ),
             (
                 "too many parts over http",
                 crate::Error::BadResponse(
@@ -1221,6 +1434,16 @@ mod tests {
             (
                 "unknown insert status over http",
                 crate::Error::BadResponse("Code: 319".into()),
+            ),
+            (
+                "a proxy's status alone",
+                crate::Error::BadResponse("502 Bad Gateway".into()),
+            ),
+            (
+                "a proxy's page",
+                crate::Error::BadResponse(
+                    "<html><head><title>504 Gateway Time-out</title></head></html>".into(),
+                ),
             ),
         ];
         for (what, err) in transport {
@@ -1235,8 +1458,10 @@ mod tests {
 
         let terminal: Vec<(&str, crate::Error)> = vec![
             ("constraint", server(469)),
-            ("custom", crate::Error::Custom("bad row".into())),
-            ("io other kind", io(ErrorKind::PermissionDenied)),
+            (
+                "a value a view can't parse",
+                crate::Error::BadResponse("Code: 6. DB::Exception: Cannot parse string".into()),
+            ),
         ];
         for (what, err) in terminal {
             let classified = classify_error("db.t", err);
@@ -1248,8 +1473,109 @@ mod tests {
         }
     }
 
-    /// The same classification, reached through the real sink: a server that
-    /// never answers the INSERT, and one that hangs up after opening it.
+    /// Rows lost in a rejected chunk, or in one whose write the caller dropped
+    /// half-way, fail the insert from there on. Every later call returns the
+    /// rejection again, or says a dropped write's rows may be stored.
+    #[tokio::test]
+    async fn an_http_insert_that_lost_rows_never_ends_well() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const WIDE: usize = 64 * 1024;
+
+        let mut wrong = Vec::new();
+        for rejected in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+            let taken = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&taken);
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut read = vec![0; 4096];
+                assert!(sock.read(&mut read).await.unwrap() > 0);
+                if rejected {
+                    let body =
+                        "Code: 469. DB::Exception: Constraint violated. (VIOLATED_CONSTRAINT)";
+                    let answer = format!(
+                        "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(answer.as_bytes()).await.unwrap();
+                    sock.shutdown().await.unwrap();
+                    let _ = tokio::io::copy(&mut sock, &mut tokio::io::sink()).await;
+                    return;
+                }
+                // Takes nothing until the write is dropped, then every byte.
+                resumed.await.unwrap();
+                while !read.ends_with(b"0\r\n\r\n") {
+                    read.clear();
+                    if sock.read_buf(&mut read).await.unwrap() == 0 {
+                        return;
+                    }
+                    let rows = read.iter().map(|b| usize::from(*b == b'x')).sum();
+                    counted.fetch_add(rows, Ordering::Relaxed);
+                }
+                sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+            });
+
+            let cache = DynamicSchemaCache::new(Duration::from_secs(300));
+            let columns = vec![ColumnDef::new("s", "String")];
+            cache.insert(
+                "db.t",
+                Arc::new(DynamicSchema::from_columns("db.t", columns)),
+            );
+            let client = Client::default().with_url(url);
+            let mut insert = DynamicInsert::http(client, "db", "t", cache);
+            let wide = json!({ "s": "x".repeat(WIDE) });
+            let wide = wide.as_object().unwrap();
+
+            let mut lost = None;
+            for _ in 0..4096 {
+                let write = insert.write_map(wide);
+                match tokio::time::timeout(Duration::from_millis(250), write).await {
+                    Ok(Ok(())) => tokio::task::yield_now().await,
+                    failed_or_dropped => {
+                        lost = Some(failed_or_dropped);
+                        break;
+                    }
+                }
+            }
+            match lost.expect("a write fails or stalls") {
+                Ok(outcome) => {
+                    let e = outcome.expect_err("only an error ends the loop");
+                    assert!(rejected && e.server_code() == Some(469), "{e:?}");
+                }
+                Err(_) => assert!(!rejected, "the rejection reaches a write"),
+            }
+            let _ = resume.send(());
+            let next = insert.write_map(wide).await;
+            let ended = tokio::time::timeout(Duration::from_secs(10), insert.end()).await;
+            server.abort();
+
+            let right = |e: &DynamicError| {
+                if rejected {
+                    matches!(e, DynamicError::EncodingError { .. })
+                        && e.server_code() == Some(469)
+                        && !e.is_retriable()
+                } else {
+                    e.is_retriable() && e.to_string().contains("may be stored")
+                }
+            };
+            if !next.as_ref().is_err_and(right) || !matches!(&ended, Ok(Err(e)) if right(e)) {
+                wrong.push(format!(
+                    "rejected {rejected}: next {next:?}, end {ended:?}, the server took {} rows",
+                    taken.load(Ordering::Relaxed) / WIDE
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Whole inserts over TCP against a scripted server.
     #[cfg(feature = "tcp")]
     mod over_tcp {
         use std::time::Duration;
@@ -1258,7 +1584,10 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
 
         use super::*;
-        use crate::tcp::mock::{serve_one_handshake, write_schema_block};
+        use crate::tcp::mock::{
+            read_to_empty_block, refuse_one_handshake, serve_one_handshake, write_end_of_stream,
+            write_exception, write_schema_block,
+        };
 
         fn rows() -> (Arc<DynamicSchema>, Map<String, Value>) {
             let schema = Arc::new(DynamicSchema::from_columns(
@@ -1320,25 +1649,347 @@ mod tests {
             }
         }
 
-        /// The server opens the INSERT and then closes: committing the block
-        /// fails in transit, not because of the rows.
+        /// A connection that never opens says nothing about the rows, whatever
+        /// stopped it, so the batch stays retriable with the cause as its
+        /// source.
+        #[tokio::test]
+        async fn a_connection_that_never_opens_is_retriable() {
+            let refusing = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let login = TcpClient::new(refusing.local_addr().unwrap().to_string());
+            let mut servers = vec![tokio::spawn(async move {
+                let (mut sock, _) = refusing.accept().await.unwrap();
+                refuse_one_handshake(&mut sock, 516, "loader: Authentication failed").await;
+            })];
+            let mut cases = vec![("rejected login", login, "Authentication failed")];
+            #[cfg(feature = "tls")]
+            {
+                let plain = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = plain.local_addr().unwrap().to_string();
+                servers.push(tokio::spawn(async move {
+                    // The second connection is the one held to a bad name.
+                    for _ in 0..2 {
+                        let (mut sock, _) = plain.accept().await.unwrap();
+                        sock.write_all(b"HTTP/1.0 400 Bad Request\r\n\r\n")
+                            .await
+                            .unwrap();
+                        // Held until the client hangs up, so it reads the answer.
+                        let _ = sock.read_to_end(&mut Vec::new()).await;
+                    }
+                }));
+                cases.push(("not TLS", TcpClient::new_tls(&*addr, "localhost"), ""));
+                // Neither an I/O error nor retriable as the pool returns it.
+                let bad_name = TcpClient::new_tls(addr, "not a name");
+                cases.push(("bad server name", bad_name, "not a name"));
+                let trust = crate::tls::TlsTrust {
+                    extra_roots: vec!["/no/such/ca.pem".into()],
+                    exclusive: true,
+                    ..crate::tls::TlsTrust::default()
+                };
+                let no_ca = TcpClient::new_tls("127.0.0.1:9", "localhost").with_tls_trust(trust);
+                cases.push(("missing CA file", no_ca, "/no/such/ca.pem"));
+            }
+
+            let (schema, row) = rows();
+            let mut wrong = Vec::new();
+            for (what, client, cause) in cases.drain(..) {
+                let mut insert = DynamicInsert::tcp(client, "db", "t", Arc::clone(&schema));
+                let err = insert.write_map(&row).await.expect_err(what);
+                if !(matches!(err, DynamicError::Transport { .. })
+                    && err.is_retriable()
+                    && err.to_string().contains(cause))
+                {
+                    wrong.push(format!("{what}: {err:?}"));
+                }
+            }
+            for server in servers.drain(..) {
+                server.abort();
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// A column type the Native codec can't write fails the same way on every
+        /// retry, so it is terminal, and nothing is dialled for it.
+        #[tokio::test]
+        async fn a_type_the_codec_lacks_is_terminal() {
+            let columns = vec![ColumnDef::new("v", "AggregateFunction(sum, UInt64)")];
+            let schema = Arc::new(DynamicSchema::from_columns("db.t", columns));
+            let mut insert = DynamicInsert::tcp(TcpClient::new("127.0.0.1:9"), "db", "t", schema);
+            let row = json!({ "v": 1 });
+            let err = insert.write_map(row.as_object().unwrap()).await;
+            let err = err.expect_err("the type has no encoding");
+            assert!(matches!(err, DynamicError::EncodingError { .. }), "{err:?}");
+            assert!(!err.is_retriable());
+        }
+
+        /// The server opens the INSERT and then closes, or answers with bytes
+        /// that are no packet: the commit fails in transit, not because of the
+        /// rows.
         #[tokio::test]
         async fn a_connection_dropped_before_commit_is_retriable() {
             let (_, row) = rows();
-            let (mut insert, server) = insert_against(|mut sock| async move {
-                let mut buf = [0u8; 4096];
-                let _ = sock.read(&mut buf).await;
-                write_schema_block(&mut sock, &[("n", "UInt64"), ("_json", "String")]).await;
-                sock.shutdown().await.unwrap();
-                sock
-            })
-            .await;
-            insert.write_map(&row).await.expect("the row buffers");
+            let mut wrong = Vec::new();
+            for hangs_up in [true, false] {
+                let (mut insert, server) = insert_against(move |mut sock| async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    write_schema_block(&mut sock, &[("n", "UInt64"), ("_json", "String")]).await;
+                    if hangs_up {
+                        sock.shutdown().await.unwrap();
+                    } else {
+                        read_to_empty_block(&mut sock).await;
+                        sock.write_all(&[0x7f]).await.unwrap();
+                    }
+                    sock
+                })
+                .await;
+                insert.write_map(&row).await.expect("the row buffers");
 
-            let err = insert.end().await.expect_err("the server hung up");
-            assert!(matches!(err, DynamicError::Transport { .. }), "got {err:?}");
-            assert!(err.is_retriable());
-            let _sock = server.await.unwrap();
+                let err = insert.end().await.expect_err("no commit was answered");
+                if !(matches!(err, DynamicError::Transport { .. })
+                    && err.is_retriable()
+                    && err.to_string().contains("may be stored"))
+                {
+                    wrong.push(format!("hangs up {hangs_up}: {err:?}"));
+                }
+                let _sock = server.await.unwrap();
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// How a TCP insert loses rows before its end.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Lost {
+            /// The server refuses, with this code, the INSERT a row with a new
+            /// set of defaulted columns commits.
+            Refused(i32),
+            /// The server never takes a block, past the `send` bound.
+            Stalled,
+            /// The caller drops the write that commits the earlier INSERT.
+            DroppedCommit,
+            /// The caller drops the write that sends a block.
+            DroppedBlock,
+        }
+
+        /// Rows lost before the end fail later writes and the end at once, as
+        /// the failure that lost them.
+        #[tokio::test]
+        async fn an_insert_that_lost_rows_never_ends_well() {
+            let short = Duration::from_millis(250);
+            let mut wrong = Vec::new();
+            for case in [
+                Lost::Refused(252),
+                Lost::Refused(469),
+                Lost::Refused(60),
+                Lost::Stalled,
+                Lost::DroppedCommit,
+                Lost::DroppedBlock,
+            ] {
+                let commits = matches!(case, Lost::Refused(_) | Lost::DroppedCommit);
+                let dropped = matches!(case, Lost::DroppedCommit | Lost::DroppedBlock);
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap().to_string();
+                let server = tokio::spawn(async move {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    serve_one_handshake(&mut sock).await;
+                    read_to_empty_block(&mut sock).await;
+                    write_schema_block(&mut sock, &[("s", "String")]).await;
+                    if commits {
+                        read_to_empty_block(&mut sock).await;
+                    }
+                    if let Lost::Refused(code) = case {
+                        write_exception(&mut sock, code, "refused").await;
+                    }
+                    std::future::pending::<()>().await;
+                });
+                let columns = vec![
+                    ColumnDef::new("s", "String"),
+                    ColumnDef::with_default_kind("d", "String", "DEFAULT"),
+                ];
+                let schema = Arc::new(DynamicSchema::from_columns("db.t", columns));
+                let client = TcpClient::new(addr).with_read_timeout(None);
+                let bound = (!dropped).then_some(short);
+                let mut insert = DynamicInsert::tcp(client, "db", "t", schema)
+                    .with_timeouts(InsertTimeouts::new(bound, bound));
+                let wide = json!({ "s": "x".repeat(256 * 1024) });
+                let wide = wide.as_object().unwrap();
+                let other = json!({ "s": "x", "d": "given" });
+                let other = other.as_object().unwrap();
+
+                // The caller's wait runs out only where the insert has no bound.
+                let patience = if dropped {
+                    short
+                } else {
+                    Duration::from_secs(5)
+                };
+                let right = |e: &DynamicError| match case {
+                    Lost::Refused(code) => {
+                        e.server_code() == Some(code) && e.is_retriable() == (code != 469)
+                    }
+                    Lost::Stalled => e.is_timed_out() && e.is_retriable(),
+                    Lost::DroppedCommit | Lost::DroppedBlock => {
+                        e.is_retriable() && e.to_string().contains("may be stored")
+                    }
+                };
+                let mut lost = Ok(Ok(()));
+                for i in 0..4096 {
+                    let row = if commits && i > 0 { other } else { wide };
+                    lost = tokio::time::timeout(patience, insert.write_map(row)).await;
+                    if !matches!(lost, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+                match lost {
+                    Ok(outcome) => {
+                        let e = outcome.expect_err("the rows are lost");
+                        assert!(!dropped, "{case:?}: {e:?}");
+                        assert!(right(&e), "{case:?}: {e:?}");
+                    }
+                    Err(_) => assert!(dropped, "{case:?}: the insert's own bound holds"),
+                }
+
+                let counted = insert.rows_written();
+                let next = tokio::time::timeout(Duration::from_secs(5), insert.write_map(other));
+                let next = next.await;
+                let ended = tokio::time::timeout(Duration::from_secs(5), insert.end()).await;
+                if !matches!(&next, Ok(Err(e)) if right(e))
+                    || !matches!(&ended, Ok(Err(e)) if right(e))
+                {
+                    wrong.push(format!(
+                        "{case:?}: {counted} counted, next {next:?}, end {ended:?}"
+                    ));
+                }
+                server.abort();
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        }
+
+        /// Dropping `end` takes the insert with it and leaves its outcome
+        /// unknown, so its connection goes too: the next insert on the client
+        /// opens a new one and commits.
+        #[tokio::test]
+        async fn the_insert_after_a_dropped_end_gets_a_new_connection() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let mut held = Vec::new();
+                for answers in [false, true] {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    serve_one_handshake(&mut sock).await;
+                    read_to_empty_block(&mut sock).await;
+                    write_schema_block(&mut sock, &[("n", "UInt64"), ("_json", "String")]).await;
+                    read_to_empty_block(&mut sock).await;
+                    if answers {
+                        write_end_of_stream(&mut sock).await;
+                    }
+                    held.push(sock);
+                }
+                std::future::pending::<()>().await;
+            });
+            let (schema, row) = rows();
+            let client = TcpClient::new(addr);
+            // Built before the clones, which share only a pool that exists.
+            client.pool();
+            let open = || DynamicInsert::tcp(client.clone(), "db", "t", Arc::clone(&schema));
+
+            let mut insert = open();
+            insert.write_map(&row).await.expect("the row buffers");
+            let dropped = tokio::time::timeout(Duration::from_millis(250), insert.end()).await;
+            assert!(dropped.is_err(), "nothing answers the commit: {dropped:?}");
+
+            let mut insert = open();
+            let stored = async {
+                insert.write_map(&row).await?;
+                insert.end().await
+            };
+            let stored = tokio::time::timeout(Duration::from_secs(5), stored).await;
+            assert!(matches!(stored, Ok(Ok(1))), "{stored:?}");
+            server.abort();
+        }
+
+        /// `end` bounds the server's final answer, or 30 s without one, and an
+        /// answer inside the bound commits. A lost answer says nothing about
+        /// the rows, and its connection is never handed out again.
+        #[tokio::test]
+        async fn the_end_bound_decides_how_long_a_commit_waits() {
+            const FALLBACK: u64 = 30;
+            let mut wrong = Vec::new();
+            for (end, answer_at) in [
+                (None, None),
+                (Some(10), None),
+                (Some(45), None),
+                (Some(45), Some(40)),
+            ] {
+                let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+                let addr = listener.local_addr().unwrap().to_string();
+                let accepting = Arc::clone(&listener);
+                let (taken, rows_taken) = tokio::sync::oneshot::channel();
+                let server = tokio::spawn(async move {
+                    let (mut sock, _) = accepting.accept().await.unwrap();
+                    serve_one_handshake(&mut sock).await;
+                    read_to_empty_block(&mut sock).await;
+                    write_schema_block(&mut sock, &[("n", "UInt64"), ("_json", "String")]).await;
+                    read_to_empty_block(&mut sock).await;
+                    let answer = answer_at.map(|s| tokio::time::sleep(Duration::from_secs(s)));
+                    taken.send(()).unwrap();
+                    match answer {
+                        Some(due) => due.await,
+                        None => std::future::pending().await,
+                    }
+                    write_end_of_stream(&mut sock).await;
+                    sock
+                });
+                let (schema, row) = rows();
+                let client = TcpClient::new(addr).with_read_timeout(None);
+                // Built before the clone, which shares only a pool that exists.
+                client.pool();
+                let mut insert = DynamicInsert::tcp(client.clone(), "db", "t", schema)
+                    .with_timeouts(InsertTimeouts::new(None, end.map(Duration::from_secs)));
+                insert.write_map(&row).await.expect("the row buffers");
+                let commit = tokio::spawn(insert.end());
+                rows_taken.await.unwrap();
+
+                // Stepped by hand while a timer decides the outcome, and real
+                // again once the answer is on the socket.
+                tokio::time::pause();
+                let began = tokio::time::Instant::now();
+                while !commit.is_finished() && !server.is_finished() {
+                    assert!(began.elapsed() < Duration::from_secs(120), "no bound");
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                    for _ in 0..20 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+                let waited = began.elapsed().as_secs();
+                tokio::time::resume();
+                let outcome = commit.await.unwrap();
+
+                let due = answer_at.or(end).unwrap_or(FALLBACK);
+                let ended = match &outcome {
+                    Ok(stored) => answer_at.is_some() && *stored == 1,
+                    // The caller's bound is `TimedOut`, the fallback says why.
+                    Err(e @ DynamicError::Transport { .. }) => {
+                        answer_at.is_none()
+                            && e.is_retriable()
+                            && e.is_timed_out() == end.is_some()
+                            && e.to_string().contains("may be stored") == end.is_none()
+                    }
+                    Err(_) => false,
+                };
+                let reused = tokio::select! {
+                    _ = listener.accept() => false,
+                    _ = client.acquire() => true,
+                };
+                // tokio rounds a deadline up to a millisecond, a step late here,
+                // and the timer started before the clock was paused.
+                let on_time = (due - 5..=due + 1).contains(&waited);
+                if !ended || !on_time || reused != outcome.is_ok() {
+                    wrong.push(format!(
+                        "end {end:?}, answer {answer_at:?}: {waited} s, reused {reused}, {outcome:?}"
+                    ));
+                }
+                server.abort();
+            }
+            assert!(wrong.is_empty(), "{}", wrong.join("\n"));
         }
 
         /// The insert's own bounds end each step against a server that opens
@@ -1425,31 +2076,84 @@ mod tests {
         }
     }
 
-    /// Every type the encoder writes has to parse as a Native block header,
-    /// or the TCP sink cannot declare the column.
+    /// Every type the encoder writes parses as a Native block header, and the
+    /// codec reads back the bytes the encoder wrote for it, value or default:
+    /// the two size a column from models of their own.
     #[cfg(feature = "tcp")]
     #[test]
-    fn native_headers_cover_every_encoder_type() {
-        let ok = [
-            ("a", "UInt64"),
-            ("b", "Nullable(String)"),
-            ("c", "LowCardinality(Nullable(String))"),
-            ("d", "Array(Int64)"),
-            ("e", "Map(String, UInt32)"),
-            ("f", "DateTime64(3, 'UTC')"),
-            ("g", "Decimal(18, 2)"),
-            ("h", "Enum8('a' = 1)"),
-            ("i", "FixedString(16)"),
-            ("j", "IPv6"),
-            ("k", "JSON"),
+    fn the_native_codec_reads_every_type_the_encoder_writes() {
+        let cases = [
+            ("String", json!("abc")),
+            ("Nullable(String)", json!("abc")),
+            ("LowCardinality(String)", json!("abc")),
+            ("LowCardinality(Nullable(String))", json!("abc")),
+            ("FixedString(5)", json!("abc")),
+            ("Bool", json!(true)),
+            ("UInt8", json!(1)),
+            ("UInt16", json!(1)),
+            ("UInt32", json!(1)),
+            ("UInt64", json!(1)),
+            ("UInt128", json!(1)),
+            ("UInt256", json!(1)),
+            ("Int8", json!(-1)),
+            ("Int16", json!(-1)),
+            ("Int32", json!(-1)),
+            ("Int64", json!(-1)),
+            ("Nullable(Int64)", json!(-1)),
+            ("Int128", json!(-1)),
+            ("Int256", json!(-1)),
+            ("Float32", json!(1.5)),
+            ("Float64", json!(1.5)),
+            ("Date", json!("2026-11-01")),
+            ("Date32", json!("2026-11-01")),
+            ("DateTime", json!("2026-11-01T08:00:00Z")),
+            ("DateTime('UTC')", json!("2026-11-01T08:00:00Z")),
+            ("DateTime64(3, 'UTC')", json!("2026-11-01T08:00:00.123Z")),
+            // Each backing width, at both of its edges.
+            ("Decimal(1, 0)", json!(1)),
+            ("Decimal(9, 2)", json!("1.25")),
+            ("Decimal(10, 2)", json!("1.25")),
+            ("Decimal(18, 2)", json!("1.25")),
+            ("Decimal(19, 2)", json!("1.25")),
+            ("Decimal(38, 2)", json!("1.25")),
+            ("Decimal(39, 2)", json!("1.25")),
+            ("Decimal(76, 2)", json!("1.25")),
+            ("UUID", json!("6f1c2e8a-0000-4000-8000-000000000001")),
+            ("IPv4", json!("192.0.2.1")),
+            ("IPv6", json!("2001:db8::1")),
+            ("Enum8('a' = 1)", json!("a")),
+            ("Enum16('a' = 1000)", json!("a")),
+            ("Point", json!([1.5, 2.5])),
+            ("Ring", json!([[1.5, 2.5]])),
+            ("LineString", json!([[1.5, 2.5]])),
+            ("Polygon", json!([[[1.5, 2.5]]])),
+            ("MultiLineString", json!([[[1.5, 2.5]]])),
+            ("MultiPolygon", json!([[[[1.5, 2.5]]]])),
+            ("JSON", json!({"a": 1})),
+            ("Array(Int64)", json!([1, 2])),
+            ("Array(Nullable(String))", json!(["a", null])),
+            ("Map(String, UInt32)", json!({"a": 1})),
+            (
+                "Map(LowCardinality(String), Array(UInt8))",
+                json!({"a": [1, 2]}),
+            ),
         ];
-        for (name, ty) in ok {
-            let headers = vec![(name.to_string(), ty.to_string())];
-            assert!(
-                ColumnSchema::from_headers(&headers).is_ok(),
-                "{ty} must parse as a Native column header"
-            );
+        let mut wrong = Vec::new();
+        for (ty, value) in cases {
+            let columns = [ColumnDef::new("v", ty)];
+            let native = ColumnSchema::from_headers(&[("v".to_string(), ty.to_string())])
+                .unwrap_or_else(|e| panic!("{ty} must parse as a Native column header: {e}"));
+            for row in [json!({ "v": value }), json!({})] {
+                let mut bytes = Vec::new();
+                DynamicRow::new(row.as_object().unwrap(), &columns)
+                    .encode_into(&mut bytes)
+                    .unwrap_or_else(|e| panic!("{ty}: {row}: {e}"));
+                if let Err(e) = encode_columns(&[bytes], &native, 0) {
+                    wrong.push(format!("{ty}: {row}: {e}"));
+                }
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
         // The encoder already writes JSON as a length-prefixed string, so the
         // block declares the column as String and the server casts it back.

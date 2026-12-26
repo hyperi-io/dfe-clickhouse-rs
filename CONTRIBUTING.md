@@ -1,6 +1,6 @@
 # Contributing
 
-This guide covers this repository, which is licensed Apache-2.0 or MIT as its LICENSE file says.
+This guide covers this repository, which is licensed Apache-2.0 as its LICENSE file says.
 
 ## Issues
 
@@ -74,7 +74,7 @@ semantic-release sets the version from the commit messages, so never edit a vers
 
 ### What this is
 
-Extensions to the official ClickHouse Rust client, in a separate crate that depends on the published `clickhouse` release. It adds a native TCP transport, runtime-schema inserts, and one client dispatching over either. Not a fork, not a rewrite, not a chart, not a schema tool. The SQL it writes itself is its INSERTs, the `system.columns` read, `SELECT 1` and `KILL QUERY`, so it creates no database, table, view, role or Kafka topic. [docs/architecture.md](docs/architecture.md) is the design.
+Extensions to the official ClickHouse Rust client, in a separate crate that depends on the published `clickhouse` release. It adds a native TCP transport and runtime-schema inserts, with one client over either transport. Not a fork, not a rewrite, not a chart, not a schema tool. The SQL it writes itself is its INSERTs, the read of `system.columns` and `system.tables`, `SELECT 1` and `KILL QUERY`, so it creates no database, table, view, role or Kafka topic. [docs/architecture.md](docs/architecture.md) is the design.
 
 ### Where things live
 
@@ -84,9 +84,10 @@ Extensions to the official ClickHouse Rust client, in a separate crate that depe
 | `src/ext.rs` | extension traits on `clickhouse::Client`, plus the typed server-exception parser |
 | `src/native/` | the Native wire codec -- HOT PATH, every row this crate reads or writes passes through it |
 | `src/tcp/` | the TCP transport: connect, handshake, connection actor, pool, retry, protocol, reader, writer |
-| `src/dynamic/` | runtime-schema inserts -- the `system.columns` schema cache, encode, insert |
+| `src/dynamic/` | runtime-schema inserts -- the schema cache, encode, insert |
 | `src/unified.rs` | `UnifiedClient`, the dispatch enum over both transports |
 | `src/tls.rs`, `src/worker.rs` | rustls trust for TCP, and the internal primitive the connection actor uses |
+| `src/error.rs`, `src/sql.rs` | the error type and its retry codes, and SQL quoting |
 | `tests/wire_docker.rs` | the type matrix against a pinned ClickHouse in Docker |
 | `tests/*_live.rs` | ignored by default -- they need a ClickHouse cluster |
 | `docs/` | the architecture, coverage, insert formats, type support, the unified client, and `crate.md`, the crates.io page |
@@ -103,14 +104,14 @@ Three ways a passing run misleads:
 | It looks like | It is actually | Where |
 |---|---|---|
 | `-D warnings` covers the crate | It reaches the `features: all` set alone. The feature matrix lints each feature set under clippy and names its warnings without failing, because `quality.rust.feature_matrix.warnings` defaults to `warn`, so feature-gated dead code and feature-conditional lints pass | `.hyperi-ci.yaml` |
-| The live tests ran | CI never runs the `#[ignore]`d tests in `tests/*_live.rs`. They need a ClickHouse cluster through `CLICKHOUSE_DFE_ENV_FILE`, and CI runs hyperi-ci's `core` test tier, which skips ignored tests | `tests/*_live.rs` |
+| The live tests ran | CI never runs the `#[ignore]`d tests in `tests/*_live.rs`. They need a ClickHouse cluster, which `CLICKHOUSE_DFE_ENV_FILE` describes. The JSON and unified ones set `insert_quorum=auto`, so they need at least two replicas. CI runs hyperi-ci's `core` test tier, which skips ignored tests | `tests/*_live.rs` |
 | Coverage is held | CI does not measure it. `coverage: false` is deliberate, because hyperi-ci reads `test.min_coverage` for Python alone. Measure out of band with `cargo llvm-cov --all-features --all-targets --summary-only`, keeping `--all-targets`, because a `--lib` run reads lower on the codec and invents regressions | `docs/coverage.md` |
 
 ### What tends to bite
 
 | Don't | Do | Why |
 |---|---|---|
-| Trust a unit test on a wire format | Add a row to `tests/wire_docker.rs` | The sparse kind-stack bug sat in code the unit tests ran without complaint, because the fixtures and the decoder were written from the same wrong reading of the spec. A server writing the bytes caught it (`0ee6201`, `docs/coverage.md`) |
+| Trust a unit test on a wire format | Add a row to `tests/wire_docker.rs` | A fixture written from the same wrong reading of the spec as the decoder agrees with it. A server writing the bytes doesn't (`docs/coverage.md`) |
 | Raise the advertised protocol revision on its own | Consume the fields the higher gates add, in the handshake and in Progress and ProfileInfo | `88137d3` advertised 54473 and stalled against a server until `64baef4` and `aae05d3` read the added fields |
 | Add `#[ignore]` to a test in `tests/wire_docker.rs` | Leave it running and let it skip when there is no container runtime | CI runs the `core` test tier, which skips ignored tests, so an ignored test in that file is one CI never runs (`tests/wire_docker.rs:16`) |
 | Assume the default feature set is linted | Run `make check-features`, and lint the sets by hand | A lint ratchet macro hid 64 warnings until `66b271f` retired it, and `d49c721` then linted the sets nobody was linting |

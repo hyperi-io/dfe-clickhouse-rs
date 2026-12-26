@@ -67,7 +67,7 @@ use crate::tcp::protocol::{DBMS_TCP_PROTOCOL_VERSION, ServerHello};
 use crate::tcp::reader::{self, ServerPacket};
 use crate::tcp::transport::MaybeTlsStream;
 use crate::tcp::writer::{self, CLIENT_NAME, CLIENT_VERSION_MAJOR_STR, CLIENT_VERSION_MINOR_STR};
-use crate::worker::{self, CommandWorker, WorkerControl, WorkerHandle};
+use crate::worker::{self, CommandWorker, SendError, WorkerControl, WorkerHandle};
 
 /// Bounded internal channel between the reader sub-task and the actor's
 /// command loop. The reader decodes inline, so a queued packet is a whole
@@ -98,9 +98,9 @@ const DEFAULT_CMD_CHANNEL: usize = 16;
 /// without doubling the buffered block count.
 const STREAM_CHANNEL_CAPACITY: usize = 4;
 
-/// Upper bound on how long the actor waits to drain response packets to
-/// EndOfStream after sending a Cancel or after a server Exception. A
-/// wedged server that ignores Cancel must not hold the actor task, and
+/// Upper bound on how long the actor waits for EndOfStream after sending a
+/// Cancel, and after the last block of an INSERT whose caller set no bound of
+/// its own. A server that never answers must not hold the actor task, and
 /// thereby its pool slot, indefinitely.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -113,7 +113,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// every other command on that connection, so blocks past this cap are
 /// rejected rather than transmitted. The server's `max_insert_block_size`
 /// default of 1M rows sits far below this ceiling at any sane row width.
-const MAX_INSERT_BLOCK_BYTES: usize = 512 * 1024 * 1024;
+pub(crate) const MAX_INSERT_BLOCK_BYTES: usize = 512 * 1024 * 1024;
 
 /// Runtime state of the actor. `Idle` post-handshake, between commands,
 /// and after FinishInsert or a surfaced Exception; `InsertActive`
@@ -177,8 +177,12 @@ pub(crate) enum ConnectionCmd {
     /// Terminate an INSERT session. The actor writes the empty-block
     /// sentinel, drains response packets to EndOfStream (or surfaces
     /// an Exception that arrives in between), then returns the actor
-    /// to [`ActorState::Idle`] so the connection can be reused.
-    FinishInsert { reply: oneshot::Sender<Result<()>> },
+    /// to [`ActorState::Idle`] so the connection can be reused. `limit`
+    /// bounds the whole of it.
+    FinishInsert {
+        limit: Option<Duration>,
+        reply: oneshot::Sender<Result<()>>,
+    },
     /// Run a streaming SELECT, forwarding each server packet through
     /// `results`. `issued` answers once the query is on the wire, or with
     /// the error that kept it off. Receiver drop triggers a protocol Cancel
@@ -262,17 +266,16 @@ impl ConnectionHandle {
     /// # Errors
     ///
     /// [`Error::Transient`] if the connection closed before the ping was
-    /// sent, [`Error::Custom`] if the actor has exited or dropped the reply
-    /// channel; any writer or reader error otherwise. An I/O failure
-    /// poisons the connection.
+    /// sent, any writer or reader error otherwise. An I/O failure poisons
+    /// the connection.
     pub async fn ping(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.inner
             .send(ConnectionCmd::Ping { reply })
             .await
-            .map_err(|_| Error::Custom("tcp: connection actor closed".into()))?;
+            .map_err(not_sent)?;
         rx.await
-            .map_err(|_| Error::Custom("tcp: connection actor dropped ping reply".into()))?
+            .map_err(|_| cut_off("tcp: connection actor dropped ping reply"))?
     }
 
     /// Run a query that streams no rows back (DDL, `SET`,
@@ -287,9 +290,10 @@ impl ConnectionHandle {
     /// # Errors
     ///
     /// [`Error::Transient`] if the connection closed before the query was
-    /// sent, [`Error::Custom`] if the actor has exited or dropped the reply
-    /// channel, [`Error::ServerException`] if the server returned one in
-    /// place of EndOfStream, or a writer / reader / drain-timeout error.
+    /// sent, [`Error::ServerException`] if the server returned one in place
+    /// of EndOfStream, [`Error::TimedOut`] past the read timeout, or an I/O
+    /// error, which a close under the query is too. After the last two the
+    /// statement may have run.
     pub async fn execute_query(
         &self,
         query_id: String,
@@ -307,10 +311,9 @@ impl ConnectionHandle {
                 reply,
             })
             .await
-            .map_err(|_| Error::Custom("tcp: connection actor closed".into()))?;
-        rx.await.map_err(|_| {
-            Error::Custom("tcp: connection actor dropped execute_query reply".into())
-        })?
+            .map_err(not_sent)?;
+        rx.await
+            .map_err(|_| cut_off("tcp: connection actor dropped execute_query reply"))?
     }
 
     /// Begin an INSERT session and return the `(name, type_name)` pairs
@@ -323,9 +326,9 @@ impl ConnectionHandle {
     /// # Errors
     ///
     /// [`Error::Transient`] if the connection closed before the INSERT was
-    /// sent, [`Error::Custom`] if the actor is already in an INSERT or has
-    /// exited, [`Error::ServerException`] if the server rejected the
-    /// INSERT before its schema block, or a writer / reader error.
+    /// sent, [`Error::Custom`] if the actor is already in an INSERT,
+    /// [`Error::ServerException`] if the server rejected the INSERT before its
+    /// schema block, or an I/O error.
     pub async fn begin_insert(
         &self,
         query_id: String,
@@ -347,10 +350,10 @@ impl ConnectionHandle {
                 reply,
             })
             .await
-            .map_err(|_| Error::Custom("tcp: connection actor closed".into()))?;
-        let outcome = rx.await.map_err(|_| {
-            Error::Custom("tcp: connection actor dropped begin_insert reply".into())
-        })?;
+            .map_err(not_sent)?;
+        let outcome = rx
+            .await
+            .map_err(|_| cut_off("tcp: connection actor dropped begin_insert reply"))?;
         abandoned.disarm();
         outcome
     }
@@ -364,9 +367,11 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if no INSERT is active, the connection closed or the
-    /// actor has exited, [`Error::ServerException`] from full-duplex detection of an
-    /// earlier block's rejection, or an I/O error.
+    /// [`Error::Custom`] if no INSERT is active or the block is over the size
+    /// cap, [`Error::ServerException`] from full-duplex detection of an earlier
+    /// block's rejection, [`Error::TimedOut`] past the read timeout, or an I/O
+    /// error, which a closed connection is too. After the last two the blocks
+    /// sent so far may be stored, this one included.
     pub async fn send_insert_block(
         &self,
         column_bytes: Vec<u8>,
@@ -382,9 +387,11 @@ impl ConnectionHandle {
                 reply,
             })
             .await
-            .map_err(|_| Error::Custom("tcp: connection actor closed".into()))?;
+            .map_err(cut_off_by_close)?;
         rx.await.map_err(|_| {
-            Error::Custom("tcp: connection actor dropped send_insert_block reply".into())
+            may_be_stored(cut_off(
+                "tcp: connection actor dropped send_insert_block reply",
+            ))
         })?
     }
 
@@ -403,8 +410,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if the actor has exited, or whatever kept the
-    /// query off the wire (a write failure or timeout, a poisoned
+    /// [`Error::Transient`] if the connection closed first, or whatever kept
+    /// the query off the wire (a write failure or timeout, a poisoned
     /// connection, an INSERT in progress). Every later error reaches the
     /// caller through `results`.
     pub(crate) async fn execute_stream(
@@ -426,9 +433,9 @@ impl ConnectionHandle {
                 results,
             })
             .await
-            .map_err(|_| Error::Custom("tcp: connection actor closed".into()))?;
+            .map_err(not_sent)?;
         rx.await
-            .map_err(|_| Error::Custom("tcp: connection actor dropped the stream".into()))?
+            .map_err(|_| cut_off("tcp: connection actor dropped the stream"))?
     }
 
     /// Open a streaming SELECT and hand back a
@@ -440,8 +447,8 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if the actor has exited, or whatever kept the
-    /// query off the wire (a write failure or timeout, a poisoned
+    /// [`Error::Transient`] if the connection closed first, or whatever kept
+    /// the query off the wire (a write failure or timeout, a poisoned
     /// connection, an INSERT in progress): the query is issued before the
     /// cursor is returned. Errors after that reach the caller via
     /// `TcpRawCursor::next_block()`.
@@ -464,17 +471,30 @@ impl ConnectionHandle {
     ///
     /// # Errors
     ///
-    /// [`Error::Custom`] if no INSERT is active, the connection closed or the
-    /// actor has exited, [`Error::ServerException`] if the server rejected the INSERT on
-    /// commit, or an I/O or drain-timeout error.
+    /// [`Error::Custom`] if no INSERT is active, [`Error::ServerException`] if
+    /// the server rejected the INSERT on commit, [`Error::TimedOut`] if it did
+    /// not take the end of the rows within the read timeout, or an I/O error,
+    /// which a closed connection and a server that has not answered 30 s later
+    /// are too.
+    ///
+    /// After the last two, or a server exception with code 319 or 416, the
+    /// outcome is unknown: the INSERT may be stored, so sending its rows again
+    /// can store them twice.
     pub async fn finish_insert(&self) -> Result<()> {
+        self.finish_insert_within(None).await
+    }
+
+    /// [`Self::finish_insert`] with `limit` on the whole of it in place of the
+    /// read timeout and the 30 s, past which it fails with [`Error::TimedOut`]
+    /// and poisons the connection.
+    pub(crate) async fn finish_insert_within(&self, limit: Option<Duration>) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.inner
-            .send(ConnectionCmd::FinishInsert { reply })
+            .send(ConnectionCmd::FinishInsert { limit, reply })
             .await
-            .map_err(|_| Error::Custom("tcp: connection actor closed".into()))?;
+            .map_err(cut_off_by_close)?;
         rx.await.map_err(|_| {
-            Error::Custom("tcp: connection actor dropped finish_insert reply".into())
+            may_be_stored(cut_off("tcp: connection actor dropped finish_insert reply"))
         })?
     }
 }
@@ -519,8 +539,9 @@ pub struct ActorConfig {
     /// INSERT block or finish write that takes longer than `d`, is treated
     /// as a stalled server: the connection is poisoned and the caller sees
     /// [`Error::TimedOut`]. The read timer resets on every packet, so it
-    /// bounds the gap BETWEEN packets, not the whole query. `None` leaves
-    /// I/O bounded only by caller-side cancellation.
+    /// bounds the gap BETWEEN packets, not the whole query. A dynamic insert's
+    /// own `end` bound replaces it on the finish write. `None` leaves I/O
+    /// bounded only by caller-side cancellation.
     pub read_timeout: Option<Duration>,
     /// Quota key echoed into every Query packet's `ClientInfo`, so the
     /// server attributes the query to the same quota the handshake
@@ -752,7 +773,7 @@ impl ConnectionActor {
                     // (e.g. its sender dropped). Treat as a torn-down
                     // socket; poison and surface.
                     self.poisoned.store(true, Ordering::Release);
-                    return Err(Error::Custom("tcp: reader sub-task exited mid-ping".into()));
+                    return Err(cut_off("tcp: reader sub-task exited mid-ping"));
                 }
             }
         }
@@ -834,9 +855,7 @@ impl ConnectionActor {
                 }
                 QueryEvent::Message(None) => {
                     self.poisoned.store(true, Ordering::Release);
-                    let _ = reply.send(Err(Error::Custom(
-                        "tcp: reader sub-task exited mid-query".into(),
-                    )));
+                    let _ = reply.send(Err(cut_off("tcp: reader sub-task exited mid-query")));
                     return;
                 }
             }
@@ -946,9 +965,7 @@ impl ConnectionActor {
                 }
                 None => {
                     self.poisoned.store(true, Ordering::Release);
-                    return Err(Error::Custom(
-                        "tcp: reader sub-task exited mid begin_insert".into(),
-                    ));
+                    return Err(cut_off("tcp: reader sub-task exited mid begin_insert"));
                 }
             }
         }
@@ -978,67 +995,102 @@ impl ConnectionActor {
             return;
         }
 
-        // Full-duplex check FIRST. `try_recv` is non-blocking, so we
-        // drain everything queued without waiting for new packets.
-        loop {
-            match self.pkt_rx.try_recv() {
-                Ok(ReaderMessage::Packet(ServerPacket::Exception(exc))) => {
-                    // Terminal, and the connection stays usable: return to
-                    // Idle and surface without draining, because no
-                    // EndOfStream follows an Exception.
-                    self.state = ActorState::Idle;
-                    let _ = reply.send(Err(exc.into_error()));
-                    return;
-                }
-                // Progress / Log -- keep draining.
-                Ok(ReaderMessage::Packet(_)) => {}
-                Ok(ReaderMessage::Error(e)) => {
-                    self.poisoned.store(true, Ordering::Release);
-                    self.state = ActorState::Idle;
-                    let _ = reply.send(Err(e));
-                    return;
-                }
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    // The reader sub-task is gone, so nothing will ever
-                    // observe the server's answer to this block.
-                    self.poisoned.store(true, Ordering::Release);
-                    self.state = ActorState::Idle;
-                    let _ = reply.send(Err(Error::Custom(
-                        "tcp: reader sub-task exited mid-INSERT".into(),
-                    )));
-                    return;
+        let sent = match self.take_queued() {
+            Ok(()) => {
+                let write = writer::send_data_block(
+                    &mut self.writer,
+                    self.server_hello.revision,
+                    "",
+                    &column_bytes,
+                    num_columns,
+                    num_rows,
+                );
+                match bounded_io(self.read_timeout, write).await {
+                    Ok(()) => Ok(()),
+                    Err(e) => Err(self.said_or(e).await),
                 }
             }
-        }
-
-        let write = writer::send_data_block(
-            &mut self.writer,
-            self.server_hello.revision,
-            "",
-            &column_bytes,
-            num_columns,
-            num_rows,
-        );
-        let result = bounded_io(self.read_timeout, write).await;
-        if result.is_err() {
-            self.poisoned.store(true, Ordering::Release);
+            Err(e) => Err(e),
+        };
+        if sent.is_err() {
             self.state = ActorState::Idle;
         }
-        let _ = reply.send(result);
+        let _ = reply.send(sent.map_err(may_be_stored));
     }
 
-    /// Terminate an INSERT session: write the empty-block sentinel,
-    /// drain response packets to EndOfStream (or surface an
-    /// Exception). Caller's `handle()` arm returns the actor to Idle
-    /// regardless of outcome.
-    async fn do_finish_insert(&mut self) -> Result<()> {
-        let write = writer::send_empty_block(&mut self.writer, self.server_hello.revision);
-        if let Err(e) = bounded_io(self.read_timeout, write).await {
+    /// Read what the server has already sent about the open INSERT, without
+    /// waiting for more. An `Err` ends the INSERT, and any but a server
+    /// exception, which no EndOfStream follows, poisons the connection.
+    fn take_queued(&mut self) -> Result<()> {
+        loop {
+            let ended = match self.pkt_rx.try_recv() {
+                Ok(ReaderMessage::Packet(ServerPacket::Exception(exc))) => {
+                    return Err(exc.into_error());
+                }
+                // Progress / Log -- keep draining.
+                Ok(ReaderMessage::Packet(_)) => continue,
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(()),
+                Ok(ReaderMessage::Error(e)) => e,
+                // The reader sub-task is gone, so nothing will ever observe
+                // the server's answer.
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    cut_off("tcp: reader sub-task exited mid-INSERT")
+                }
+            };
             self.poisoned.store(true, Ordering::Release);
-            return Err(e);
+            return Err(ended);
         }
-        self.drain_to_end_of_stream().await
+    }
+
+    /// Why an INSERT write ended with `failed`: the server's own exception
+    /// where one was on its way, else `failed`. A write that timed out has a
+    /// peer that may never answer, so only a broken one waits.
+    async fn said_or(&mut self, failed: Error) -> Error {
+        self.poisoned.store(true, Ordering::Release);
+        let answer = if matches!(failed, Error::TimedOut) {
+            self.take_queued()
+        } else {
+            self.drain_to_end_of_stream().await
+        };
+        match answer {
+            Err(said @ Error::ServerException { .. }) => said,
+            _ => failed,
+        }
+    }
+
+    /// Terminate an INSERT session: write the empty-block sentinel and
+    /// drain response packets to EndOfStream (or surface an Exception).
+    /// `limit` bounds the two together. Without one the write has the read
+    /// timeout and the drain [`DRAIN_TIMEOUT`]. Caller's `handle()` arm returns
+    /// the actor to Idle regardless of outcome.
+    async fn do_finish_insert(&mut self, limit: Option<Duration>) -> Result<()> {
+        let outcome = if let Some(limit) = limit {
+            let finish = async {
+                self.end_rows(None).await?;
+                self.read_to_end_of_stream().await
+            };
+            let finished = tokio::time::timeout(limit, finish).await;
+            finished.unwrap_or_else(|_| {
+                self.poisoned.store(true, Ordering::Release);
+                Err(Error::TimedOut)
+            })
+        } else {
+            match self.end_rows(self.read_timeout).await {
+                Ok(()) => self.drain_to_end_of_stream().await,
+                Err(e) => Err(e),
+            }
+        };
+        outcome.map_err(may_be_stored)
+    }
+
+    /// Write the empty block that ends an INSERT's rows, within `bound`.
+    async fn end_rows(&mut self, bound: Option<Duration>) -> Result<()> {
+        self.take_queued()?;
+        let write = writer::send_empty_block(&mut self.writer, self.server_hello.revision);
+        match bounded_io(bound, write).await {
+            Ok(()) => Ok(()),
+            Err(e) => Err(self.said_or(e).await),
+        }
     }
 
     /// Streaming SELECT body: forward every packet the reader sub-task
@@ -1131,9 +1183,7 @@ impl ConnectionActor {
                 QueryEvent::Message(None) => {
                     self.poisoned.store(true, Ordering::Release);
                     let _ = results
-                        .send(Err(Error::Custom(
-                            "tcp: reader sub-task exited mid-stream".into(),
-                        )))
+                        .send(Err(cut_off("tcp: reader sub-task exited mid-stream")))
                         .await;
                     return;
                 }
@@ -1142,43 +1192,40 @@ impl ConnectionActor {
     }
 
     /// Drain response packets until EndOfStream, bounded by
-    /// [`DRAIN_TIMEOUT`]. Used after sending Cancel (post caller-drop)
-    /// or after a server Exception so the next caller starts on a
-    /// clean stream pointer.
+    /// [`DRAIN_TIMEOUT`]. Used after sending Cancel (post caller-drop) so the
+    /// next caller starts on a clean stream pointer.
     ///
     /// On timeout the connection is poisoned, so the pool's `recycle`
     /// refuses it on the `is_alive()` check.
     async fn drain_to_end_of_stream(&mut self) -> Result<()> {
-        let drain = async {
-            loop {
-                match self.pkt_rx.recv().await {
-                    Some(ReaderMessage::Packet(ServerPacket::EndOfStream)) => return Ok(()),
-                    Some(ReaderMessage::Packet(ServerPacket::Exception(exc))) => {
-                        // The caller already has its own error; this one
-                        // only affects the drain's return value.
-                        return Err(exc.into_error());
-                    }
-                    Some(ReaderMessage::Packet(_)) => {}
-                    Some(ReaderMessage::Error(e)) => {
-                        self.poisoned.store(true, Ordering::Release);
-                        return Err(e);
-                    }
-                    None => {
-                        self.poisoned.store(true, Ordering::Release);
-                        return Err(Error::Custom(
-                            "tcp: reader sub-task exited mid-drain".into(),
-                        ));
-                    }
-                }
-            }
-        };
+        let drain = self.read_to_end_of_stream();
         let Ok(drained) = tokio::time::timeout(DRAIN_TIMEOUT, drain).await else {
             self.poisoned.store(true, Ordering::Release);
-            return Err(Error::Custom(
-                "tcp: drain to EndOfStream exceeded 30s timeout".into(),
-            ));
+            return Err(drain_expired());
         };
         drained
+    }
+
+    /// Discard response packets until EndOfStream or an Exception, with no
+    /// bound of its own.
+    async fn read_to_end_of_stream(&mut self) -> Result<()> {
+        loop {
+            match self.pkt_rx.recv().await {
+                Some(ReaderMessage::Packet(ServerPacket::EndOfStream)) => return Ok(()),
+                Some(ReaderMessage::Packet(ServerPacket::Exception(exc))) => {
+                    return Err(exc.into_error());
+                }
+                Some(ReaderMessage::Packet(_)) => {}
+                Some(ReaderMessage::Error(e)) => {
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(e);
+                }
+                None => {
+                    self.poisoned.store(true, Ordering::Release);
+                    return Err(cut_off("tcp: reader sub-task exited mid-drain"));
+                }
+            }
+        }
     }
 }
 
@@ -1190,16 +1237,17 @@ impl CommandWorker for ConnectionActor {
     }
 
     fn refuse(cmd: Self::Command) {
-        refuse_unsent(cmd, "tcp: connection is closed; command not sent");
+        refuse_unsent(cmd, CLOSED);
     }
 
     async fn handle(&mut self, cmd: Self::Command) {
         // A command queued behind the one that poisoned the stream must not reach it.
         // An open INSERT still drains first, so a rejection buffered ahead of a close surfaces.
-        let continues_insert = matches!(
-            cmd,
-            ConnectionCmd::SendInsertBlock { .. } | ConnectionCmd::FinishInsert { .. }
-        );
+        let continues_insert = self.state == ActorState::InsertActive
+            && matches!(
+                cmd,
+                ConnectionCmd::SendInsertBlock { .. } | ConnectionCmd::FinishInsert { .. }
+            );
         if self.poisoned.load(Ordering::Acquire) && !continues_insert {
             refuse_unsent(cmd, "tcp: connection is poisoned; command not sent");
             return;
@@ -1227,7 +1275,7 @@ impl CommandWorker for ConnectionActor {
             (
                 ActorState::Idle,
                 ConnectionCmd::SendInsertBlock { reply, .. }
-                | ConnectionCmd::FinishInsert { reply },
+                | ConnectionCmd::FinishInsert { reply, .. },
             ) => {
                 let _ = reply.send(Err(Error::Custom("tcp: no INSERT session active".into())));
             }
@@ -1293,8 +1341,8 @@ impl CommandWorker for ConnectionActor {
                 self.do_send_insert_block(column_bytes, num_columns, num_rows, reply)
                     .await;
             }
-            (ActorState::InsertActive, ConnectionCmd::FinishInsert { reply }) => {
-                let result = self.do_finish_insert().await;
+            (ActorState::InsertActive, ConnectionCmd::FinishInsert { limit, reply }) => {
+                let result = self.do_finish_insert(limit).await;
                 // The session is over either way, so return to Idle and
                 // leave the connection reusable for non-INSERT commands.
                 self.state = ActorState::Idle;
@@ -1380,6 +1428,56 @@ where
     }
 }
 
+/// Why a command given to a closed connection failed.
+const CLOSED: &str = "tcp: connection is closed; command not sent";
+
+/// A command that starts work never reached the actor.
+fn not_sent(_: SendError) -> Error {
+    Error::Transient(CLOSED.into())
+}
+
+/// A command inside an INSERT never reached the actor.
+fn cut_off_by_close(_: SendError) -> Error {
+    may_be_stored(cut_off(CLOSED))
+}
+
+/// The connection ended under a command the server may have run. An I/O error,
+/// as when the server hangs up: `is_retriable_transport` knows it for a
+/// connection fault, and [`Error::is_retriable`] doesn't promise a safe resend.
+pub(crate) fn cut_off(why: &'static str) -> Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, why).into()
+}
+
+/// No EndOfStream arrived within [`DRAIN_TIMEOUT`].
+fn drain_expired() -> Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        format!("tcp: drain to EndOfStream exceeded {DRAIN_TIMEOUT:?}"),
+    )
+    .into()
+}
+
+/// The connection failed under an INSERT, with the fault as its source.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}; the INSERT was cut off and what it sent may be stored")]
+struct CutOff(#[source] Box<dyn std::error::Error + Send + Sync>);
+
+/// Say of the fault that ended an INSERT that its rows may be stored. It is an
+/// I/O error whatever it was, because an answer that doesn't decode says no
+/// more about the rows than a lost one. A server exception is the server's own
+/// answer, and [`Error::TimedOut`] carries no text.
+fn may_be_stored(e: Error) -> Error {
+    let source = match e {
+        Error::ServerException { .. } | Error::TimedOut => return e,
+        Error::Other(source) => source,
+        other => Box::new(other),
+    };
+    let kind = source
+        .downcast_ref::<std::io::Error>()
+        .map_or(std::io::ErrorKind::InvalidData, std::io::Error::kind);
+    std::io::Error::new(kind, CutOff(source)).into()
+}
+
 /// Answer a command without touching the socket. [`Error::Transient`] because
 /// a fresh connection may succeed where this one cannot, except inside an
 /// INSERT: the server may have stored its earlier blocks, so a resend could
@@ -1390,10 +1488,9 @@ fn refuse_unsent(cmd: ConnectionCmd, why: &'static str) {
         ConnectionCmd::Ping { reply } | ConnectionCmd::ExecuteQuery { reply, .. } => {
             let _ = reply.send(Err(refusal()));
         }
-        ConnectionCmd::SendInsertBlock { reply, .. } | ConnectionCmd::FinishInsert { reply } => {
-            let _ = reply.send(Err(Error::Custom(format!(
-                "{why}; the INSERT was cut off and earlier blocks may be stored"
-            ))));
+        ConnectionCmd::SendInsertBlock { reply, .. }
+        | ConnectionCmd::FinishInsert { reply, .. } => {
+            let _ = reply.send(Err(may_be_stored(cut_off(why))));
         }
         ConnectionCmd::BeginInsert { reply, .. } => {
             let _ = reply.send(Err(refusal()));
@@ -1438,8 +1535,9 @@ async fn reader_loop(
 mod tests {
     use super::*;
     use crate::native::io::ClickHouseWrite;
-    use crate::tcp::mock::{write_schema_block, write_uint64_payload_block};
+    use crate::tcp::mock::{write_exception, write_schema_block, write_uint64_payload_block};
     use crate::tcp::protocol::{ClientPacketId, DBMS_TCP_PROTOCOL_VERSION, ServerPacketId};
+    use crate::tcp::retry::is_retriable_transport;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1458,6 +1556,23 @@ mod tests {
 
     /// [`paired`] against a server that reports `revision` in its Hello.
     async fn paired_at_revision(revision: u64) -> (ConnectionHandle, TcpStream) {
+        let (handle, server, _client) = paired_by(revision, ActorConfig::default()).await;
+        (handle, server)
+    }
+
+    /// Like [`paired`] but threads an explicit [`ActorConfig`] (e.g. a
+    /// `read_timeout`) into the spawned actor.
+    async fn paired_with_config(config: ActorConfig) -> (ConnectionHandle, TcpStream) {
+        let (handle, server, _client) = paired_by(DBMS_TCP_PROTOCOL_VERSION, config).await;
+        (handle, server)
+    }
+
+    /// The actor's handle, the server side, and a second descriptor on the
+    /// client's socket.
+    async fn paired_by(
+        revision: u64,
+        config: ActorConfig,
+    ) -> (ConnectionHandle, TcpStream, socket2::Socket) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connect_fut = TcpStream::connect(addr);
@@ -1466,8 +1581,8 @@ mod tests {
         let client = client.unwrap();
         let _ = client.set_nodelay(true);
         let _ = server.set_nodelay(true);
+        let second = socket2::SockRef::from(&client).try_clone().unwrap();
 
-        let stream = MaybeTlsStream::Plain(client);
         let hello = ServerHello {
             server_name: "mock".to_string(),
             version: (1, 0, 0),
@@ -1475,31 +1590,25 @@ mod tests {
             timezone: None,
             display_name: None,
         };
-        let handle = ConnectionActor::spawn(stream, hello);
-        (handle, server)
+        let stream = MaybeTlsStream::Plain(client);
+        let handle = ConnectionActor::spawn_with_config(stream, hello, config);
+        (handle, server, second)
     }
 
-    /// Like [`paired`] but threads an explicit [`ActorConfig`] (e.g. a
-    /// `read_timeout`) into the spawned actor.
-    async fn paired_with_config(config: ActorConfig) -> (ConnectionHandle, TcpStream) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let connect_fut = TcpStream::connect(addr);
-        let accept_fut = async { listener.accept().await.unwrap().0 };
-        let (client, server) = tokio::join!(connect_fut, accept_fut);
-        let client = client.unwrap();
-        let _ = client.set_nodelay(true);
-        let _ = server.set_nodelay(true);
-        let stream = MaybeTlsStream::Plain(client);
-        let hello = ServerHello {
-            server_name: "mock".to_string(),
-            version: (1, 0, 0),
-            revision: DBMS_TCP_PROTOCOL_VERSION,
-            timezone: None,
-            display_name: None,
-        };
-        let handle = ConnectionActor::spawn_with_config(stream, hello, config);
-        (handle, server)
+    /// Open an INSERT on `handle` against `server`.
+    async fn open_insert(handle: &ConnectionHandle, server: &mut TcpStream) {
+        let opener = handle.clone();
+        let begin = tokio::spawn(async move {
+            let sql = "INSERT INTO t FORMAT Native".into();
+            opener
+                .begin_insert("q".into(), sql, Vec::new(), Vec::new())
+                .await
+        });
+        let mut buf = [0u8; 4096];
+        let read = tokio::io::AsyncReadExt::read(server, &mut buf).await;
+        assert!(read.expect("the Query packet") > 0);
+        write_schema_block(server, &[("n", "UInt64")]).await;
+        begin.await.unwrap().expect("the INSERT opens");
     }
 
     /// Read one byte from the server side.
@@ -1608,21 +1717,94 @@ mod tests {
         });
         let mut buf = [0u8; 4096];
         assert!(server.read(&mut buf).await.expect("the Query packet") > 0);
-        let queued = handle.clone();
-        let ping = tokio::spawn(async move { queued.ping().await });
-        tokio::task::yield_now().await;
         let kept = handle.clone();
+        let mut ping = std::pin::pin!(kept.ping());
+        std::future::poll_fn(|cx| {
+            assert!(ping.as_mut().poll(cx).is_pending(), "the ping is queued");
+            std::task::Poll::Ready(())
+        })
+        .await;
 
         handle.close().await.expect("close should succeed");
 
-        let refused = ping.await.unwrap().expect_err("the ping never ran");
+        let refused = ping.await.expect_err("the ping never ran");
         assert!(matches!(refused, Error::Transient(_)), "{refused:?}");
         let interrupted = query.await.unwrap().expect_err("the query was cut off");
         assert!(
             !interrupted.is_retriable(),
             "the server may have run it: {interrupted:?}"
         );
+        assert!(is_retriable_transport(&interrupted), "{interrupted:?}");
         assert!(!kept.is_alive(), "a closed connection must not be reused");
+    }
+
+    /// The same split for a command given to a connection that has closed: one
+    /// that starts work was not sent, and one inside an INSERT cut it off.
+    #[tokio::test]
+    async fn a_command_after_close_says_what_was_not_sent() {
+        let (handle, _server) = paired().await;
+        let kept = handle.clone();
+        handle.close().await.expect("close should succeed");
+
+        let text = String::new;
+        for (what, unsent) in [
+            ("ping", kept.ping().await),
+            (
+                "query",
+                kept.execute_query(text(), text(), Vec::new(), Vec::new())
+                    .await,
+            ),
+            (
+                "insert",
+                kept.begin_insert(text(), text(), Vec::new(), Vec::new())
+                    .await
+                    .map(drop),
+            ),
+            (
+                "stream",
+                kept.execute_stream_cursor(text(), text(), Vec::new(), Vec::new())
+                    .await
+                    .map(drop),
+            ),
+        ] {
+            assert!(
+                matches!(unsent, Err(Error::Transient(_))),
+                "{what}: {unsent:?}"
+            );
+        }
+        for (what, cut_off) in [
+            ("block", kept.send_insert_block(Vec::new(), 1, 1).await),
+            ("finish", kept.finish_insert().await),
+        ] {
+            let e = cut_off.expect_err(what);
+            assert!(!e.is_retriable(), "{what}: {e:?}");
+            assert!(is_retriable_transport(&e), "{what}: {e:?}");
+            assert!(e.to_string().contains("may be stored"), "{what}: {e}");
+        }
+    }
+
+    /// A connection that broke inside an INSERT is what every later command of
+    /// that INSERT reports, not a session the caller never opened.
+    #[tokio::test]
+    async fn an_insert_on_a_broken_connection_keeps_blaming_the_connection() {
+        use tokio::io::AsyncReadExt;
+        let (handle, mut server) = paired().await;
+        let server_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            assert!(server.read(&mut buf).await.expect("the Query packet") > 0);
+            write_schema_block(&mut server, &[("n", "UInt64")]).await;
+        });
+        handle
+            .begin_insert(String::new(), "INSERT".into(), Vec::new(), Vec::new())
+            .await
+            .expect("the INSERT opens");
+        server_task.await.expect("the server hangs up");
+
+        for attempt in ["the commit", "the commit asked again"] {
+            let e = handle.finish_insert().await.expect_err(attempt);
+            assert!(is_retriable_transport(&e), "{attempt}: {e:?}");
+            assert!(e.to_string().contains("may be stored"), "{attempt}: {e}");
+        }
     }
 
     #[test]
@@ -1646,7 +1828,7 @@ mod tests {
             num_rows: 1,
             reply,
         });
-        let finish = refused(|reply| ConnectionCmd::FinishInsert { reply });
+        let finish = refused(|reply| ConnectionCmd::FinishInsert { limit: None, reply });
         let stream = refused(|issued| ConnectionCmd::ExecuteStream {
             query_id: String::new(),
             query: String::new(),
@@ -1672,8 +1854,11 @@ mod tests {
         assert!(begin.is_retriable(), "{begin:?}");
         assert!(ping.is_retriable(), "{ping:?}");
         assert!(query.is_retriable(), "{query:?}");
-        assert!(!block.is_retriable(), "{block:?}");
-        assert!(!finish.is_retriable(), "{finish:?}");
+        for cut_off in [block, finish] {
+            assert!(!cut_off.is_retriable(), "{cut_off:?}");
+            assert!(is_retriable_transport(&cut_off), "{cut_off:?}");
+            assert!(cut_off.to_string().contains("may be stored"), "{cut_off}");
+        }
     }
 
     /// A server that ignores Cancel must not hold the actor, and thereby
@@ -1864,60 +2049,133 @@ mod tests {
             .expect("the server must see the connection end");
     }
 
-    /// A server that rejects an INSERT and then closes poisons the connection
-    /// through the reader, but the rejection is already queued. The caller
-    /// must see it, not a transient refusal a retry loop would replay.
+    /// A server that rejects an INSERT and then goes away poisons the
+    /// connection through the reader, but the rejection is already queued. The
+    /// caller must see it, not a cut-off a retry loop would replay, and a reset
+    /// must not hide it behind the write that failed.
     #[tokio::test]
     async fn an_insert_rejection_queued_before_a_close_still_reaches_the_caller() {
-        use tokio::io::AsyncReadExt;
-        let (handle, mut server) = paired().await;
-
-        let opener = handle.clone();
-        let begin = tokio::spawn(async move {
-            opener
-                .begin_insert(
-                    "q_reject".into(),
-                    "INSERT INTO t FORMAT Native".into(),
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .await
-        });
-        let mut buf = [0u8; 4096];
-        let n = server.read(&mut buf).await.expect("the Query packet");
-        assert!(n > 0);
-        write_schema_block(&mut server, &[("n", "UInt64")]).await;
-        begin.await.unwrap().expect("the INSERT opens");
-
-        server
-            .write_var_uint(ServerPacketId::Exception as u64)
-            .await
-            .unwrap();
-        server.write_i32_le(469).await.unwrap();
-        server.write_string(b"DB::Exception").await.unwrap();
-        server.write_string(b"constraint violated").await.unwrap();
-        server.write_string(b"").await.unwrap();
-        AsyncWriteExt::write_u8(&mut server, 0).await.unwrap();
-        server.flush().await.unwrap();
-        server.shutdown().await.unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while handle.is_alive() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        let mut wrong = Vec::new();
+        // (finish or send, reset or half-close, the reader has seen the close)
+        for (finish, reset, seen) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, true),
+            (true, true, true),
+            (false, true, false),
+            (true, true, false),
+        ] {
+            let (handle, mut server) = paired().await;
+            open_insert(&handle, &mut server).await;
+            write_exception(&mut server, 469, "constraint violated").await;
+            if reset {
+                socket2::SockRef::from(&server)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+                drop(server);
+            } else {
+                server.shutdown().await.unwrap();
             }
-        })
-        .await
-        .expect("the reader poisons the connection on the close");
+            if seen {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while handle.is_alive() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the reader poisons the connection on the close");
+            }
 
-        let err = handle
-            .send_insert_block(Vec::new(), 1, 0)
-            .await
-            .expect_err("the buffered rejection must surface");
-        assert!(
-            matches!(err, Error::ServerException { code: 469, .. }),
-            "got {err:?}"
-        );
-        assert!(!err.is_retriable(), "a constraint violation is terminal");
+            let outcome = if finish {
+                handle.finish_insert().await
+            } else {
+                handle.send_insert_block(Vec::new(), 1, 0).await
+            };
+            let err = outcome.expect_err("the buffered rejection must surface");
+            if !matches!(err, Error::ServerException { code: 469, .. }) || err.is_retriable() {
+                wrong.push(format!(
+                    "finish {finish}, reset {reset}, seen {seen}: {err:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The fault under a cut-off INSERT stays its source, so a caller can still
+    /// read the OS code or the TLS alert, and its kind is kept.
+    #[test]
+    fn a_cut_off_insert_keeps_the_fault_as_its_source() {
+        use std::error::Error as _;
+
+        let reset = std::io::Error::from_raw_os_error(104);
+        let kind = reset.kind();
+        let undecodable = Error::BadResponse("tcp: unknown server packet id 127".into());
+        for (fault, kind, code) in [
+            (Error::from(reset), kind, Some(104)),
+            (undecodable, std::io::ErrorKind::InvalidData, None),
+        ] {
+            let text = fault.to_string();
+            let Error::Other(cut) = may_be_stored(fault) else {
+                panic!("{text}: an I/O error, whatever the fault")
+            };
+            let cut = cut.downcast::<std::io::Error>().expect("an I/O error");
+            assert_eq!(cut.kind(), kind, "{text}");
+            assert!(cut.to_string().starts_with(&text), "{cut}");
+            let source = cut.source().expect("the fault is the source");
+            assert_eq!(source.to_string(), text);
+            let io = source.downcast_ref::<std::io::Error>();
+            assert_eq!(io.and_then(std::io::Error::raw_os_error), code, "{text}");
+        }
+    }
+
+    /// `(caller's bound, read timeout, seconds waited)` for the end of an INSERT
+    /// whose last write the server never takes: the caller's bound covers all
+    /// of it, and the read timeout bounds the write where the caller gave none.
+    #[tokio::test]
+    async fn the_callers_bound_beats_the_read_timeout_at_the_end_of_an_insert() {
+        use std::io::Write as _;
+
+        let mut wrong = Vec::new();
+        for (limit, read_timeout, due) in [
+            (Some(45), Some(5), 45),
+            (Some(45), None, 45),
+            (None, Some(60), 60),
+        ] {
+            let config = ActorConfig {
+                read_timeout: read_timeout.map(Duration::from_secs),
+                ..ActorConfig::default()
+            };
+            let (handle, mut server, mut client) =
+                paired_by(DBMS_TCP_PROTOCOL_VERSION, config).await;
+            open_insert(&handle, &mut server).await;
+            // Until the kernel takes no more, once it has passed on what it can.
+            let zeros = vec![0; 65536];
+            let mut quiet = 0;
+            while quiet < 3 {
+                quiet += 1;
+                while client.write(&zeros).is_ok_and(|n| n > 0) {
+                    quiet = 0;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // Nothing is left on the socket, so only the timers move the clock.
+            tokio::time::pause();
+            let began = tokio::time::Instant::now();
+            let ended = tokio::time::timeout(
+                Duration::from_secs(600),
+                handle.finish_insert_within(limit.map(Duration::from_secs)),
+            )
+            .await;
+            let waited = began.elapsed().as_secs();
+            tokio::time::resume();
+            if !matches!(ended, Ok(Err(Error::TimedOut))) || waited != due || handle.is_alive() {
+                wrong.push(format!(
+                    "limit {limit:?}, read timeout {read_timeout:?}: {waited} s, {ended:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A poisoned connection may still hold the previous answer on the wire,
@@ -2141,7 +2399,7 @@ mod tests {
 
         let server_task = tokio::spawn(async move {
             let _drained = drain_client_bytes(&mut server).await;
-            write_server_exception(&mut server, 60, "no such table").await;
+            write_exception(&mut server, 60, "no such table").await;
             // Then answer the Ping that proves the actor is Idle.
             let id = read_byte(&mut server).await;
             assert_eq!(u64::from(id), ClientPacketId::Ping as u64);
@@ -2331,24 +2589,7 @@ mod tests {
         // connection -- which the is_alive assertion below would catch.
         let server_task = tokio::spawn(async move {
             let _drained = drain_client_bytes(&mut server).await;
-            server
-                .write_var_uint(ServerPacketId::Exception as u64)
-                .await
-                .unwrap();
-            server.write_i32_le(60i32).await.unwrap();
-            server
-                .write_string("DB::Exception".as_bytes())
-                .await
-                .unwrap();
-            server
-                .write_string("table not found".as_bytes())
-                .await
-                .unwrap();
-            server.write_string("".as_bytes()).await.unwrap();
-            tokio::io::AsyncWriteExt::write_u8(&mut server, 0u8)
-                .await
-                .unwrap(); // obsolete has_nested byte
-            server.flush().await.unwrap();
+            write_exception(&mut server, 60, "table not found").await;
             server
         });
 
@@ -2487,23 +2728,6 @@ mod tests {
     // -----------------------------------------------------------------
     // INSERT lifecycle (BeginInsert / SendInsertBlock / FinishInsert)
     // -----------------------------------------------------------------
-
-    /// Write a single server Exception packet with the supplied code +
-    /// message, and nothing after it. This is the realistic terminal
-    /// shape: a real server sends NO EndOfStream after a query
-    /// Exception, so the actor must surface the error without draining.
-    async fn write_server_exception(server: &mut TcpStream, code: i32, message: &str) {
-        server
-            .write_var_uint(ServerPacketId::Exception as u64)
-            .await
-            .unwrap();
-        server.write_i32_le(code).await.unwrap();
-        server.write_string(b"DB::Exception").await.unwrap();
-        server.write_string(message.as_bytes()).await.unwrap();
-        server.write_string(b"").await.unwrap();
-        AsyncWriteExt::write_u8(server, 0).await.unwrap(); // obsolete has_nested byte
-        server.flush().await.unwrap();
-    }
 
     #[tokio::test]
     async fn insert_state_machine_rejects_ping_when_busy() {
@@ -2646,7 +2870,7 @@ mod tests {
             // Push an Exception "between blocks" -- give the actor a
             // moment to handle the schema block first.
             tokio::time::sleep(Duration::from_millis(20)).await;
-            write_server_exception(&mut server, 241, "MEMORY_LIMIT_EXCEEDED").await;
+            write_exception(&mut server, 241, "MEMORY_LIMIT_EXCEEDED").await;
             server
         });
 
@@ -2757,7 +2981,7 @@ mod tests {
             let _drained = drain_client_bytes(&mut server).await;
             // Need not send a schema block first -- the server can
             // reject the query before any data flows.
-            write_server_exception(&mut server, 60, "table not found").await;
+            write_exception(&mut server, 60, "table not found").await;
             server
         });
 

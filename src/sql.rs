@@ -12,7 +12,14 @@
 //! Quoting for the names and values a caller puts in SQL text.
 //!
 //! Upstream's escaper does the work, so a name is quoted the same way here and
-//! in `clickhouse::Client`.
+//! in `clickhouse::Client`. Upstream keeps it outside its version promises, so
+//! `Cargo.toml` pins the exact upstream release.
+//!
+//! The output is for SQL sent as it stands, through `UnifiedClient::execute`,
+//! `TcpClient::query` or [`clickhouse::Client::query_raw`].
+//! [`clickhouse::Client::query`] reads its text as a template, quotes included:
+//! it turns `??` into `?`, which names another table, and takes a lone `?` as an
+//! argument to bind.
 
 /// `name` as a backquoted identifier.
 ///

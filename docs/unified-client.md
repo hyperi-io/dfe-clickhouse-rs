@@ -1,6 +1,6 @@
 # Unified client: one entry point over two transports
 
-Why this design exists, for anyone weighing it for upstream. The code is in `src/unified.rs`. This page is the argument, not the API reference.
+Why this design exists, for anyone weighing it for upstream. The code is in `src/unified.rs`.
 
 `clickhouse::Client` speaks HTTP and nothing else. A native-TCP client is a
 separate type with no shared interface, so a consumer that picks its transport
@@ -67,10 +67,62 @@ flowchart LR
 
 `dynamic_insert` resolves the schema through whichever transport is configured and returns a `DynamicInsert` bound to it. The TCP arm resolves the schema eagerly, because `DynamicInsert::tcp` needs it up front. The HTTP arm leaves it to the first write. Encoding is RowBinaryWithNamesAndTypes for HTTP and Native columnar for TCP, sharing the encoder.
 
-A caller that holds a `clickhouse::Client` or a `TcpClient` opens the insert directly. `DynamicInsert::http` takes a `DynamicSchemaCache` and reads the schema on the first write. `DynamicInsert::tcp` takes the schema, which `fetch_dynamic_schema_tcp` reads under an optional bound, and `with_schema_cache` names the cache a mismatch should drop it from. `fetch_dynamic_schema` is the same read over HTTP, for a caller that wants the schema itself. The schema carries the table's `COMMENT` and each column's. `DynamicSchemaCache::expiring_within(headroom)` lists the tables to read again before their TTL ends.
+## Opening an insert directly
 
-`Error::server_code` and `DynamicError::server_code` return the server's exception code on either transport, for a caller with its own retry rules. `Error::is_retriable_code` documents the codes this crate retries and the ones it leaves out. `sql::identifier` and `sql::string` quote names and values for SQL that takes no parameter.
+A caller that holds a `clickhouse::Client` or a `TcpClient` opens the insert without the enum:
 
-`with_timeouts(InsertTimeouts::new(send, end))` bounds opening the INSERT, each send and the server's final answer, and over HTTP the schema read the insert makes. A step past its bound fails retriable, and `DynamicError::is_timed_out` says so. `with_schema_refresh(SchemaRefresh::AtExpiry)` keeps a cached schema through a mismatch until its TTL, for a caller that refreshes it itself. `schema()` hands back the shared schema the rows were encoded against. Keep that `Arc` before `end()`, which consumes the insert, and compare it with a fresh read (`DynamicSchema::same_columns`) once a rejection comes back.
+- `DynamicInsert::http` takes a `DynamicSchemaCache` and reads the schema on the first write. `fetch_dynamic_schema` is the same read, for a caller that wants the schema itself.
+- `DynamicInsert::tcp` takes the schema, which `fetch_dynamic_schema_tcp` reads under an optional bound. `with_schema_cache` names the cache a mismatch should drop it from.
 
-`shape_for_type` applies the encoder's rules for a `JSON` value, a `Point`, a lone value bound for an `Array`, and zoned or over-precise date-time text to one value bound for a JSONEachRow body, for the column types `needs_shaping` names. It leaves numbers as they are, so a numeric epoch and an integer too wide for its column can store differently in the two formats, as [insert-formats](insert-formats.md#where-the-encoder-and-jsoneachrow-differ) shows.
+The schema has the table's `COMMENT` and each column's.
+
+`shape_for_type` applies the encoder's rules to one value bound for a JSONEachRow body, for the column types `needs_shaping` names: a `JSON` value, a `Point`, a lone value bound for an `Array` and zoned or over-precise date-time text. It leaves numbers as they are, so a numeric epoch and an integer too wide for its column can store differently in the two formats, as [insert-formats](insert-formats.md#where-the-encoder-and-jsoneachrow-differ) shows.
+
+## When an insert fails
+
+Test `DynamicError::is_retriable()`, not the variant:
+
+```rust,ignore
+match insert.end().await {
+    Ok(rows) => println!("stored {rows} rows"),
+    // The whole batch again. Some of it may be stored.
+    Err(e) if e.is_retriable() => retry(batch, e),
+    Err(e) => dead_letter(batch, e),
+}
+```
+
+What each variant means, over either transport:
+
+| Variant | Cause | Retriable |
+|---|---|---|
+| `SchemaFetch` | The schema read failed | yes |
+| `EmptySchema` | No such table, or no grant on it | yes |
+| `SchemaMismatch` | The table is gone or no longer matches the cached schema | yes |
+| `Transport` | The connection, the login or the server failed, not the rows | yes |
+| `UnsupportedType` | The encoder can't write the column's type | no |
+| `EncodingError` | The encoder or the server rejected a value | no |
+
+`Transport` covers a connection that never opens or breaks part-way, a timeout, a proxy's error page, a rejected login, a missing grant, and a server that can't take rows, such as a full disk or a memory limit. A server code this crate doesn't know is one too, so it never reads as bad rows. A connection can fail to open on an unreachable server, an unreadable CA file or a rejected certificate. After a `Transport` failure the server may have stored the rows, so a retry is at-least-once ([deduplication](insert-formats.md#defaulted-columns-split-a-batch-into-inserts)).
+
+`Error::server_code` and `DynamicError::server_code` return the server's exception code on either transport. The crate never retries an insert, so the caller does, with the whole batch. `DynamicError::is_retriable` says whether the same rows may land on another attempt. It covers more than `Error::is_retriable_code`, which leaves out the codes someone has to act on: a rejected login, a missing grant, a full disk (243) or a dropped table (60). Back off between attempts, and alert on those.
+
+Two codes can be about the table or a value: 117 (`INCORRECT_DATA`) and 70 (`CANNOT_CONVERT_TYPE`). Both are `SchemaMismatch`, so [compare the schemas](#refreshing-a-cached-schema) before a second attempt.
+
+An insert that has lost rows is finished. Each later call on it, `end()` included, returns the first failure again with its class and code.
+
+## Timeouts
+
+`with_timeouts(InsertTimeouts::new(send, end))` bounds each step on the client side. A step past its bound fails retriable, and `DynamicError::is_timed_out` says so.
+
+- `send` bounds opening the INSERT and each send, and over HTTP the schema read the insert makes.
+- `end` bounds the server's final answer. Over TCP it replaces the client's read timeout on the last write, and the wait for that answer is 30 s where `end` is `None`.
+
+## Refreshing a cached schema
+
+A schema mismatch drops the cached schema, so the next insert reads the table again. A caller that refreshes the cache itself sets `with_schema_refresh(SchemaRefresh::AtExpiry)`, which keeps the schema until its TTL. `DynamicSchemaCache::expiring_within(headroom)` lists the tables whose schema has expired or will within `headroom`.
+
+`schema()` returns the shared schema the rows were encoded against. Keep that `Arc` before `end()`, which consumes the insert. After a rejection, compare it with a fresh read (`DynamicSchema::same_columns`) to tell a changed table from bad rows.
+
+## Names and values in SQL text
+
+`sql::identifier` and `sql::string` quote names and values for SQL that takes no parameter. Send that SQL through `UnifiedClient::execute`, `TcpClient::query` or `clickhouse::Client::query_raw`. `clickhouse::Client::query` reads its text as a template, even inside quotes: a `?` in a name becomes an argument to bind, and `??` becomes `?`, which names another table.

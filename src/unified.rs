@@ -346,7 +346,6 @@ mod tests {
         sock.flush().await.unwrap();
     }
 
-    /// The same two columns as a `format=Native` HTTP body.
     /// The body a server writes for `FORMAT Native` once the request carries
     /// `client_protocol_version`: block info, the counts, then each column
     /// with its custom-serialization flag. Byte-for-byte what the TCP Data
@@ -525,6 +524,8 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             sock.write_all(b"0\r\n\r\n").await.unwrap();
+            // Closed with request bytes unread it would reset the connection.
+            let _ = sock.read_to_end(&mut Vec::new()).await;
         });
         url
     }
@@ -605,21 +606,27 @@ mod tests {
         let _sock = server.await.unwrap();
     }
 
-    /// A ping is only useful if a server rejection reaches the caller rather
-    /// than reading as a healthy round trip.
+    /// A server rejection over HTTP reaches the caller with its code, from
+    /// whichever call it answers.
     #[tokio::test]
-    async fn ping_surfaces_a_server_rejection() {
+    async fn every_http_call_surfaces_a_server_rejection() {
         let mock = Mock::new();
-        // 60 = UNKNOWN_TABLE, returned the way the server returns one.
-        mock.add(handlers::exception(60));
         let client = UnifiedClient::Http(Client::default().with_url(mock.url()));
 
-        let err = client.ping().await.expect_err("the mock rejects");
-
-        assert!(
-            matches!(err, crate::Error::BadResponse(_)),
-            "a rejection must not read as success: {err:?}"
-        );
+        // UNKNOWN_TABLE, then TOO_MANY_SIMULTANEOUS_QUERIES.
+        for (code, retriable) in [(60, false), (202, true)] {
+            for call in ["ping", "execute", "fetch_columns"] {
+                mock.add(handlers::exception(code));
+                let outcome = match call {
+                    "ping" => client.ping().await,
+                    "execute" => client.execute("SYSTEM FLUSH LOGS").await,
+                    _ => client.fetch_columns("SELECT 1").await.map(drop),
+                };
+                let err = outcome.expect_err(call);
+                assert_eq!(err.server_code(), Some(i32::from(code)), "{call}: {err:?}");
+                assert_eq!(err.is_retriable(), retriable, "{call}: {err:?}");
+            }
+        }
     }
 
     /// The transport-specific escape hatches: each arm hands back its own

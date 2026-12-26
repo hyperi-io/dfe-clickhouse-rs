@@ -15,9 +15,10 @@
 //! # Recycle semantics
 //!
 //! [`ConnectionHandle::is_alive`] checks the poisoned flag and whether a
-//! clone closed the connection; it does not probe the socket. The actor's reader sub-task poisons on any I/O
-//! failure and the writer arms poison on any send failure, so a torn
-//! connection is flagged before its channel ever closes.
+//! clone closed the connection. It does not probe the socket. The actor's
+//! reader sub-task poisons on any I/O failure and the writer arms poison on
+//! any send failure, so a torn connection is flagged before its channel ever
+//! closes.
 //!
 //! Refusing a connection shuts its actor down and waits, so the socket
 //! and the reader sub-task are gone before the slot refills. That wait
@@ -43,8 +44,8 @@ use crate::tls::{SharedTls, TlsConfigSource};
 
 /// Default maximum number of pooled TCP connections per pool.
 ///
-/// Matches the existing HTTP pool default so a user switching
-/// transports keeps the same concurrency ceiling. Callers that need
+/// Matches the HTTP pool's default, so both transports have the same
+/// concurrency ceiling. Callers that need
 /// a different value tune through [`PoolConfig::max_size`] before
 /// [`build_pool`] is called.
 pub(crate) const DEFAULT_MAX_SIZE: usize = 8;
@@ -113,9 +114,9 @@ pub struct TcpConnectionManager {
     /// [`PoolConfig::read_timeout`]. `None` leaves I/O bounded only by
     /// caller-side cancellation.
     pub read_timeout: Option<Duration>,
-    /// Budget for one whole `create`, shared across the endpoints it walks;
-    /// see [`PoolConfig::create_timeout`], whose `None` leaves only an
-    /// endpoint's last address unbounded.
+    /// Budget for connecting, shared across the endpoints one `create` walks,
+    /// and again for loading the TLS trust. See
+    /// [`PoolConfig::create_timeout`] for what `None` leaves unbounded.
     pub create_timeout: Option<Duration>,
 }
 
@@ -274,14 +275,14 @@ impl managed::Manager for TcpConnectionManager {
             ));
         }
         // A trust that cannot be read is an error, never a fall back to the
-        // default anchors. Its read is outside the budget, because a slow disk
-        // is not a slow endpoint.
+        // default anchors. Its read has a budget of its own, because a slow
+        // disk is not a slow endpoint.
         let kind = match &self.kind {
             ConnectKindConfig::Plain => ConnectKind::Plain,
             #[cfg(feature = "tls")]
             ConnectKindConfig::Tls { server_name } => ConnectKind::Tls {
                 server_name: server_name.clone(),
-                config: self.tls.config().await?,
+                config: self.tls.config(self.create_timeout).await?,
             },
             #[cfg(not(feature = "tls"))]
             ConnectKindConfig::Tls { .. } => {
@@ -403,6 +404,11 @@ pub struct PoolConfig {
     /// share is split the same way across the addresses its name resolves to.
     /// `None` bounds every address but an endpoint's last at the 10s default
     /// and waits on the last indefinitely.
+    ///
+    /// Loading a TLS trust is not part of that total. The pool loads it once,
+    /// and a connection that needs it waits this long again before it fails
+    /// with [`Error::Connect`], or indefinitely under `None`. The load carries
+    /// on, and the next connection waits for it rather than starting another.
     pub create_timeout: Option<Duration>,
     /// How long `Manager::recycle` may take before deadpool aborts
     /// it. `None` waits indefinitely.
@@ -423,7 +429,8 @@ pub struct PoolConfig {
     /// The read timer resets on each packet, so it bounds the gap BETWEEN
     /// packets, not total query time -- a long streaming SELECT that keeps
     /// delivering blocks never trips it. A block write is bounded as a
-    /// whole, so size the timeout for the largest block. Defaults to 300s,
+    /// whole, so size the timeout for the largest block. A dynamic insert's
+    /// own `end` bound replaces it on the finish write. Defaults to 300s,
     /// and `None` leaves I/O bounded only by caller-side cancellation.
     pub read_timeout: Option<Duration>,
 }
@@ -486,9 +493,8 @@ pub enum ConnectKindConfig {
     #[default]
     Plain,
     /// TLS over TCP. Held even when `tls` is off so the
-    /// struct layout stays stable; connecting then returns an error
-    /// if the feature is missing rather than silently downgrading to
-    /// plain.
+    /// struct layout stays stable. Without the feature every connection
+    /// fails and none falls back to plain.
     Tls {
         /// SNI sent in the ClientHello and the name every endpoint's
         /// certificate is validated against. `None` validates each endpoint
@@ -560,8 +566,6 @@ mod tests {
     use crate::tcp::connection_actor::ConnectionActor;
     use crate::tcp::protocol::{DBMS_TCP_PROTOCOL_VERSION, ServerHello};
     use crate::tcp::transport::MaybeTlsStream;
-    // `Arc`, `AtomicUsize`, `Ordering` are brought in via `super::*`
-    // (the manager now uses them for the round-robin cursor).
     use tokio::net::{TcpListener, TcpStream};
 
     /// Spin up a loopback `TcpStream` and wrap it in a
@@ -895,7 +899,7 @@ mod tests {
     // the real manager (not via the pool); the server side of the
     // handshake is scripted in `crate::tcp::mock`.
     use crate::tcp::connect::ConnectKind;
-    use crate::tcp::mock::serve_one_handshake;
+    use crate::tcp::mock::{refusing, serve_one_handshake};
     use deadpool::managed::Manager as _;
 
     /// Bind a loopback listener and spawn a task that accepts up to
@@ -965,16 +969,12 @@ mod tests {
         );
     }
 
-    /// A refusing endpoint (a bound-then-immediately-dropped listener,
-    /// so connects are refused) must be skipped within a single
-    /// `create` pass, connecting to the next accepting endpoint.
+    /// A refusing endpoint must be skipped within a single `create` pass,
+    /// connecting to the next accepting endpoint.
     #[tokio::test]
     async fn create_fails_over_to_next_endpoint() {
-        // A listener bound then dropped frees its port; connects to it
-        // are refused (ECONNREFUSED) rather than hanging.
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = refusing();
+        let refusing = refusing.to_string();
 
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let accepting = spawn_mock_endpoint(1, 1, Arc::clone(&order)).await;
@@ -999,9 +999,7 @@ mod tests {
     /// and an empty resolution names the endpoint.
     #[tokio::test]
     async fn an_endpoint_walks_every_address_it_resolves_to() {
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap();
-        drop(dead);
+        let (_held, refusing) = refusing();
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let accepting: std::net::SocketAddr = spawn_mock_endpoint(1, 1, Arc::clone(&order))
             .await
@@ -1137,9 +1135,8 @@ mod tests {
         }
     }
 
-    /// A name that will not resolve fails BEFORE the connect, on a
-    /// different branch from a refused port, and the comment there claims
-    /// one bad host must not sink the pass. That claim was never tested.
+    /// A name that will not resolve fails before the connect, on a different
+    /// branch from a refused port, and the pass goes on to the next endpoint.
     #[tokio::test]
     async fn create_fails_over_past_an_unresolvable_endpoint() {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1190,18 +1187,34 @@ mod tests {
         assert!(err.to_string().contains("no endpoints configured"), "{err}");
     }
 
+    /// Fail closed: a build without the `tls` feature refuses a connection that
+    /// asks for TLS, and never dials it in plain text.
+    #[cfg(not(feature = "tls"))]
+    #[tokio::test]
+    async fn tls_without_the_feature_never_connects() {
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let accepting = spawn_mock_endpoint(0, 1, Arc::clone(&order)).await;
+        let mut mgr = manager_over(vec![accepting]);
+        mgr.kind = ConnectKindConfig::Tls { server_name: None };
+
+        let Err(err) = mgr.create().await else {
+            panic!("TLS was asked for and this build has none")
+        };
+
+        assert!(
+            matches!(&err, Error::Custom(why) if why.contains("`tls` feature")),
+            "{err:?}"
+        );
+        assert!(order.lock().unwrap().is_empty(), "the endpoint was dialled");
+    }
+
     /// When every endpoint refuses, a single `create` pass tries them
     /// all and surfaces a typed connect error -- it does not hang or
     /// panic.
     #[tokio::test]
     async fn create_surfaces_error_when_all_endpoints_refuse() {
-        let mut refusing = Vec::new();
-        for _ in 0..2 {
-            let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            refusing.push(dead.local_addr().unwrap().to_string());
-            drop(dead);
-        }
-        let mgr = manager_over(refusing);
+        let held = [refusing(), refusing()];
+        let mgr = manager_over(held.iter().map(|(_, addr)| addr.to_string()).collect());
         // let-else, not `expect_err`: `ConnectionHandle` is not `Debug`.
         let Err(err) = mgr.create().await else {
             panic!("all endpoints refuse; create must not connect")
@@ -1216,15 +1229,14 @@ mod tests {
 
     /// Fail closed: a CA file that cannot be read stops every connection with
     /// an error naming it, before anything is dialled, and the pool reads it
-    /// again on the next acquire.
+    /// again on the next acquire. Once read it is kept.
     #[cfg(feature = "tls")]
     #[tokio::test]
     async fn an_unreadable_ca_file_refuses_to_connect_until_it_is_there() {
         let dir = tempfile::tempdir().unwrap();
         let ca = dir.path().join("ca.pem");
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = refusing();
+        let refusing = refusing.to_string();
         let pool = build_pool(
             vec![refusing],
             ConnectKindConfig::Tls { server_name: None },
@@ -1238,22 +1250,26 @@ mod tests {
         )
         .expect("a pool builds without reading its trust");
 
-        let Err(err) = pool.get().await else {
+        let Err(managed::PoolError::Backend(err)) = pool.get().await else {
             panic!("an unreadable CA file must refuse to connect")
         };
         assert!(
-            err.to_string().contains(&ca.display().to_string()),
-            "the error must name the CA file, got: {err}"
+            matches!(&err, Error::Connect(why) if why.contains(&ca.display().to_string())),
+            "a failed connect that names the CA file, got: {err:?}"
         );
 
         std::fs::write(&ca, include_str!("../testdata/test_ca.pem")).unwrap();
-        let Err(managed::PoolError::Backend(err)) = pool.get().await else {
-            panic!("nothing listens on the endpoint")
-        };
-        assert!(
-            crate::tcp::retry::is_retriable_transport(&err),
-            "with the file there the endpoint is dialled, got: {err}"
-        );
+        for file in ["there", "gone again"] {
+            let Err(managed::PoolError::Backend(err)) = pool.get().await else {
+                panic!("nothing listens on the endpoint")
+            };
+            assert_eq!(
+                reach(&err),
+                Reach::Refused,
+                "with the file {file} the endpoint is dialled, got: {err:?}"
+            );
+            let _ = std::fs::remove_file(&ca);
+        }
     }
 
     /// `(each address's failure in order, the one reported)`: an address that
@@ -1402,9 +1418,8 @@ mod tests {
     #[tokio::test]
     async fn create_reports_the_endpoint_that_answered() {
         let (answering, config, server) = untrusted_tls_endpoint().await;
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = refusing();
+        let refusing = refusing.to_string();
 
         let mut wrong = Vec::new();
         for endpoints in [

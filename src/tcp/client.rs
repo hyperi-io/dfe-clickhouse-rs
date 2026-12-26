@@ -16,12 +16,14 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use deadpool::managed::Object;
+
 use crate::error::Result;
 use crate::tcp::client_ext::{
     self, TcpInsertSession, execute_query_via_pool, execute_stream_via_pool, insert_native_via_pool,
 };
 use crate::tcp::cursor::TcpRawCursor;
-use crate::tcp::pool::{NativePool, TcpClientConfig, build_pool};
+use crate::tcp::pool::{NativePool, TcpClientConfig, TcpConnectionManager, build_pool};
 use crate::tcp::query::TcpQuery;
 use crate::tcp::retry::RetryPolicy;
 
@@ -217,7 +219,8 @@ impl TcpClient {
 
     /// How long `Manager::create` (connect + handshake) may take in total,
     /// split across the configured endpoints so a silent one cannot use the
-    /// whole budget.
+    /// whole budget. Loading a TLS trust has the same length of time to itself
+    /// first: [`PoolConfig::create_timeout`][crate::tcp::pool::PoolConfig::create_timeout].
     #[must_use]
     pub fn with_pool_create_timeout(mut self, d: Option<Duration>) -> Self {
         self.config.pool.create_timeout = d;
@@ -235,6 +238,7 @@ impl TcpClient {
 
     /// Per-operation I/O deadline threaded into every spawned actor: the gap
     /// between packets on a read, and the whole of an INSERT block or finish
+    /// write. A dynamic insert's own `end` bound replaces it on the finish
     /// write. A timeout poisons the connection and returns
     /// [`crate::Error::TimedOut`]. Defaults to 300s, and `None` turns it off.
     #[must_use]
@@ -254,7 +258,8 @@ impl TcpClient {
     }
 
     /// Supply a declarative trust description. The first connection reads it on
-    /// tokio's blocking pool, and one that cannot be read fails the connection.
+    /// tokio's blocking pool. One that cannot be read fails that connection
+    /// with [`crate::Error::Connect`], and the next reads it again.
     #[cfg(feature = "tls")]
     #[must_use]
     pub fn with_tls_trust(mut self, trust: crate::tls::TlsTrust) -> Self {
@@ -310,12 +315,15 @@ impl TcpClient {
     ///
     /// See [`Self::pool`].
     pub async fn ping(&self) -> Result<()> {
-        let conn = self
-            .pool()
+        self.acquire().await?.ping().await
+    }
+
+    /// Take a pooled connection, opening one if need be.
+    pub(crate) async fn acquire(&self) -> Result<Object<TcpConnectionManager>> {
+        self.pool()
             .get()
             .await
-            .map_err(crate::tcp::retry::map_pool_error)?;
-        conn.ping().await
+            .map_err(crate::tcp::retry::map_pool_error)
     }
 
     /// Stage `sql` for [`TcpQuery::execute`] or
@@ -331,7 +339,8 @@ impl TcpClient {
     /// # Errors
     ///
     /// A pool-acquire failure, [`crate::Error::ServerException`] if the
-    /// server rejected the statement, or a transport error.
+    /// server rejected the statement, or a transport error, after which the
+    /// statement may have run.
     ///
     /// # Panics
     ///
@@ -357,9 +366,9 @@ impl TcpClient {
 
     /// Open a streaming SELECT, yielding decoded Native blocks.
     ///
-    /// Row-typed `fetch::<T>()` needs upstream's `pub(crate)` RowBinary
-    /// deserialiser and is not available yet; read columns by name off
-    /// each [`crate::native::DecodedBlock`] instead.
+    /// Read columns by name off each [`crate::native::DecodedBlock`]. There is
+    /// no row-typed `fetch::<T>()`, because upstream's RowBinary deserialiser
+    /// is private to it.
     ///
     /// # Errors
     ///
@@ -403,28 +412,24 @@ impl TcpClient {
         insert_native_via_pool(self.pool(), query_id, sql, &self.query_settings).await
     }
 
-    /// [`Self::insert_native`] with `name` set to `value` for this INSERT
-    /// alone, in place of any value the client carries. `None` sends the
+    /// [`Self::insert_native`] on `conn`, with `name` set to `value` for this
+    /// INSERT alone, in place of any value the client carries. `None` sends the
     /// client's settings unchanged.
     #[cfg(feature = "dynamic")]
-    pub(crate) async fn insert_native_with(
+    pub(crate) async fn insert_native_on(
         &self,
+        conn: Object<TcpConnectionManager>,
         query_id: &str,
         sql: &str,
         name: &str,
         value: Option<&str>,
     ) -> Result<TcpInsertSession> {
-        let Some(value) = value else {
-            return self.insert_native(query_id, sql).await;
-        };
-        let mut settings: Vec<(String, String)> = self
-            .query_settings
-            .iter()
-            .filter(|(n, _)| n != name)
-            .cloned()
-            .collect();
-        settings.push((name.to_string(), value.to_string()));
-        insert_native_via_pool(self.pool(), query_id, sql, &settings).await
+        let mut settings = self.query_settings.to_vec();
+        if let Some(value) = value {
+            settings.retain(|(n, _)| n != name);
+            settings.push((name.to_string(), value.to_string()));
+        }
+        client_ext::open_insert(conn, query_id, sql, settings).await
     }
 
     /// The value of a setting added with [`Self::with_setting`], the last one
@@ -526,58 +531,55 @@ mod tests {
         }
     }
 
-    /// A CA file that is slow to read does not stop the runtime. The file is a
-    /// FIFO, whose read ends only when the writer below closes it, and the one
-    /// worker thread has to answer that writer while the read is still open.
+    /// A CA file that is slow to read holds neither the runtime nor a caller
+    /// past the create timeout, and the next connection uses the read already
+    /// under way. The file is a FIFO, whose read ends when the writer closes it.
     #[cfg(all(feature = "tls", unix))]
     #[tokio::test]
-    async fn a_slow_trust_read_leaves_the_runtime_running() {
-        use std::io::Write as _;
-        use std::sync::mpsc;
-
+    async fn a_slow_trust_read_is_bounded_and_left_for_the_next_connection() {
         let dir = tempfile::tempdir().unwrap();
         let ca = dir.path().join("ca.pem");
         let made = std::process::Command::new("mkfifo").arg(&ca).status();
         assert!(made.unwrap().success(), "mkfifo");
-
-        let (reading, read_began) = tokio::sync::oneshot::channel();
-        let (answer, answered) = mpsc::channel();
+        let (answer, answered) = std::sync::mpsc::channel();
         let fifo = ca.clone();
         let writer = std::thread::spawn(move || {
-            // Opening a FIFO to write waits for its reader.
-            let mut file = std::fs::OpenOptions::new().write(true).open(fifo).unwrap();
-            reading.send(()).unwrap();
-            let ran = answered.recv_timeout(Duration::from_secs(5)).is_ok();
-            file.write_all(include_bytes!("../testdata/test_ca.pem"))
-                .unwrap();
-            ran
+            // Bounded, so a read on the runtime's own thread fails the test
+            // rather than hanging it.
+            let _ = answered.recv_timeout(Duration::from_secs(10));
+            std::fs::write(fifo, include_str!("../testdata/test_ca.pem"))
         });
 
-        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
-        let client =
-            TcpClient::new_tls(refusing, "localhost").with_tls_trust(crate::tls::TlsTrust {
-                extra_roots: vec![ca],
+        let (_held, refusing) = crate::tcp::mock::refusing();
+        let client = TcpClient::new_tls(refusing.to_string(), "localhost")
+            .with_tls_trust(crate::tls::TlsTrust {
+                extra_roots: vec![ca.clone()],
                 exclusive: true,
                 ..crate::tls::TlsTrust::default()
-            });
-        let ping = tokio::spawn(async move { client.ping().await });
-        tokio::time::timeout(Duration::from_secs(10), read_began)
-            .await
-            .expect("the ping reads the CA file")
-            .unwrap();
-        let _ = answer.send(());
+            })
+            .with_pool_create_timeout(Some(Duration::from_millis(200)));
+        let refused = |e: &crate::Error| {
+            matches!(e, crate::Error::Other(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused))
+        };
 
-        let err = ping.await.unwrap().expect_err("nothing listens there");
+        let err = client.ping().await.expect_err("the read is stalled");
         assert!(
-            writer.join().unwrap(),
-            "the runtime was blocked for the whole read"
+            matches!(err, crate::Error::Connect(_)) && err.is_retriable(),
+            "{err:?}"
         );
-        assert!(
-            crate::tcp::retry::is_retriable_transport(&err),
-            "the trust loaded and the endpoint was dialled, got: {err}"
-        );
+
+        answer.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        // Gone, so a connection that started a read of its own would fail on it.
+        std::fs::remove_file(&ca).unwrap();
+        // Dialled only once the trust has loaded.
+        let dialled =
+            async { while !refused(&client.ping().await.expect_err("nothing listens there")) {} };
+        tokio::time::timeout(Duration::from_secs(10), dialled)
+            .await
+            .expect("the read finishes and the endpoint is dialled");
     }
 
     /// `(addr, server_name, name every endpoint is held to)`: the address's own

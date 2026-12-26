@@ -10,11 +10,14 @@
 //! module only routes pooled handles into it.
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use deadpool::managed::Object;
 
 use crate::error::{Error, Result};
 use crate::tcp::connection_actor::ConnectionHandle;
 use crate::tcp::cursor::TcpRawCursor;
-use crate::tcp::pool::NativePool;
+use crate::tcp::pool::{NativePool, TcpConnectionManager};
 use crate::tcp::retry::{RetryPolicy, map_pool_error, run_with_retry};
 
 /// Default rows per Native block on the TCP insert path. Matches
@@ -154,7 +157,7 @@ fn poison_unless_server_rejected(conn: &ConnectionHandle, e: &Error) {
 /// connection instead of wedging the slot for every later borrower.
 #[non_exhaustive]
 pub struct TcpInsertSession {
-    handle: deadpool::managed::Object<crate::tcp::pool::TcpConnectionManager>,
+    handle: Object<TcpConnectionManager>,
     /// Set by [`Self::finish`] and [`Self::abort`]; while it is false the
     /// actor is still mid-INSERT and [`Drop`] must poison the connection.
     settled: bool,
@@ -177,22 +180,22 @@ impl TcpInsertSession {
     ///
     /// # Errors
     ///
-    /// [`Error::ServerException`] if the server rejected an earlier
-    /// block (full-duplex detection), or an I/O error from the writer.
+    /// [`Error::Custom`] if the block is over the 512 MiB cap, which sends
+    /// nothing and leaves the session open for a smaller one,
+    /// [`Error::ServerException`] if the server rejected an earlier block
+    /// (full-duplex detection), [`Error::TimedOut`] past the read timeout, or
+    /// an I/O error. After the last two the rows sent so far may be stored,
+    /// this block's included.
     pub async fn send_block(
         &self,
         column_bytes: Vec<u8>,
         num_columns: u64,
         num_rows: u64,
     ) -> Result<()> {
-        let result = self
-            .handle
+        // The connection poisons itself where the failure broke it.
+        self.handle
             .send_insert_block(column_bytes, num_columns, num_rows)
-            .await;
-        if let Err(ref e) = result {
-            poison_unless_server_rejected(&self.handle, e);
-        }
-        result
+            .await
     }
 
     /// Terminate the INSERT session and return the connection to the
@@ -201,9 +204,24 @@ impl TcpInsertSession {
     /// # Errors
     ///
     /// [`Error::ServerException`] if the server rejected the INSERT on
-    /// commit, or an I/O or drain-timeout error.
-    pub async fn finish(mut self) -> Result<()> {
-        let result = self.handle.finish_insert().await;
+    /// commit, [`Error::TimedOut`] if it did not take the end of the rows
+    /// within the read timeout, or an I/O error, which a server that has not
+    /// answered 30 s later is too.
+    ///
+    /// After any error but a server exception the outcome is unknown: the
+    /// server may have stored every row and its answer never arrived. Under
+    /// the codes 319 and 416 the server doesn't know either. Such an
+    /// error can be [retriable][Error::is_retriable], and sending the rows
+    /// again can store them twice. Where that matters, set
+    /// `insert_deduplication_token` on a table that deduplicates inserts.
+    pub async fn finish(self) -> Result<()> {
+        self.finish_within(None).await
+    }
+
+    /// [`Self::finish`] with `limit` on the whole of it, past which it fails
+    /// with [`Error::TimedOut`].
+    pub(crate) async fn finish_within(mut self, limit: Option<Duration>) -> Result<()> {
+        let result = self.handle.finish_insert_within(limit).await;
         if let Err(ref e) = result {
             poison_unless_server_rejected(&self.handle, e);
         }
@@ -258,13 +276,18 @@ pub async fn insert_native_via_pool(
     settings: &[(String, String)],
 ) -> Result<TcpInsertSession> {
     let conn = pool.get().await.map_err(map_pool_error)?;
+    open_insert(conn, query_id, sql, settings.to_vec()).await
+}
+
+/// [`insert_native_via_pool`] on a connection the caller holds.
+pub(crate) async fn open_insert(
+    conn: Object<TcpConnectionManager>,
+    query_id: &str,
+    sql: &str,
+    settings: Vec<(String, String)>,
+) -> Result<TcpInsertSession> {
     let server_columns = match conn
-        .begin_insert(
-            query_id.to_string(),
-            sql.to_string(),
-            settings.to_vec(),
-            Vec::new(),
-        )
+        .begin_insert(query_id.to_string(), sql.to_string(), settings, Vec::new())
         .await
     {
         Ok(cols) => cols,
@@ -290,11 +313,13 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::AsyncWriteExt;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpListener;
 
     use crate::native::io::{ClickHouseRead, ClickHouseWrite};
     use crate::tcp::handshake::HandshakeConfig;
-    use crate::tcp::mock::{serve_one_handshake, write_schema_block, write_uint64_payload_block};
+    use crate::tcp::mock::{
+        serve_one_handshake, write_exception, write_schema_block, write_uint64_payload_block,
+    };
     use crate::tcp::pool::{ConnectKindConfig, PoolConfig, build_pool};
     use crate::tcp::protocol::{ClientPacketId, ServerPacketId};
     use crate::tcp::retry::is_retriable_transport;
@@ -315,18 +340,6 @@ mod tests {
             )
             .expect("test pool builds"),
         )
-    }
-
-    async fn write_exception(sock: &mut TcpStream, code: i32, message: &str) {
-        sock.write_var_uint(ServerPacketId::Exception as u64)
-            .await
-            .unwrap();
-        sock.write_i32_le(code).await.unwrap();
-        sock.write_string(b"DB::Exception").await.unwrap();
-        sock.write_string(message.as_bytes()).await.unwrap();
-        sock.write_string(b"").await.unwrap();
-        AsyncWriteExt::write_u8(sock, 0).await.unwrap();
-        sock.flush().await.unwrap();
     }
 
     /// A rejected statement leaves the socket in a known-good state, so
@@ -368,15 +381,10 @@ mod tests {
     /// arrives as `Custom` would be treated as terminal.
     #[tokio::test]
     async fn insert_native_pool_error_stays_typed() {
-        // A listener bound then dropped frees its port, so connects to
-        // it are refused rather than hanging.
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = crate::tcp::mock::refusing();
+        let refusing = refusing.to_string();
 
         let pool = pool_of(refusing, 1);
-        // `TcpInsertSession` is not `Debug`, so match rather than
-        // `expect_err`.
         // let-else, not `expect_err`: `TcpInsertSession` is not `Debug`.
         let Err(err) = insert_native_via_pool(&pool, "q", "INSERT INTO t FORMAT Native", &[]).await
         else {

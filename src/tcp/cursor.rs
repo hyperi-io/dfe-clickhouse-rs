@@ -3,12 +3,8 @@
 //! Pairs with `crate::tcp::connection_actor::ConnectionCmd::ExecuteStream`.
 //!
 //! [`TcpRawCursor`] yields whole [`DecodedBlock`]s one at a time; callers
-//! walk the columnar container themselves, with no row-serde bridge.
-//!
-//! A per-row deserialising cursor that bridges to the upstream
-//! `crate::Row` trait needs a transpose pass from the column-oriented
-//! [`DecodedBlock`] back to per-row RowBinary, so it lands with its
-//! implementation rather than as an always-erroring placeholder.
+//! read columns by name off each one. Rows can't be deserialised through
+//! upstream's `Row` trait.
 //!
 //! # Cancel-on-drop
 //!
@@ -20,8 +16,9 @@
 use deadpool::managed::Object;
 use tokio::sync::mpsc;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::native::decode::DecodedBlock;
+use crate::tcp::connection_actor::cut_off;
 use crate::tcp::pool::TcpConnectionManager;
 use crate::tcp::reader::ServerPacket;
 
@@ -83,9 +80,9 @@ impl TcpRawCursor {
     ///
     /// # Errors
     ///
-    /// - [`Error::ServerException`] if the server returned an Exception
+    /// - [`crate::Error::ServerException`] if the server returned an Exception
     ///   mid-stream; the actor leaves the connection reusable.
-    /// - [`Error::Custom`] if the actor exited before EndOfStream.
+    /// - An I/O error if the actor exited before EndOfStream.
     /// - Any I/O or decode error the actor forwarded; the actor poisons
     ///   the connection on those.
     pub async fn next_block(&mut self) -> Result<Option<DecodedBlock>> {
@@ -99,9 +96,7 @@ impl TcpRawCursor {
                     if self.saw_eos {
                         return Ok(None);
                     }
-                    return Err(Error::Custom(
-                        "tcp: connection actor exited before EndOfStream".into(),
-                    ));
+                    return Err(cut_off("tcp: connection actor exited before EndOfStream"));
                 }
                 Some(Err(e)) => {
                     self.done = true;
@@ -140,6 +135,7 @@ impl TcpRawCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::Error;
     use crate::native::decode::DecodedColumn;
     use crate::tcp::reader::ServerPacket;
 
@@ -224,13 +220,8 @@ mod tests {
             .next_block()
             .await
             .expect_err("a closed channel without EndOfStream is an error");
-        match err {
-            Error::Custom(msg) => assert!(
-                msg.contains("before EndOfStream"),
-                "expected a truncated-stream message, got {msg}"
-            ),
-            other => panic!("expected Custom, got {other:?}"),
-        }
+        assert!(crate::tcp::retry::is_retriable_transport(&err), "{err:?}");
+        assert!(err.to_string().contains("before EndOfStream"), "{err}");
         // Terminal afterwards, like every other end state.
         assert!(cur.next_block().await.unwrap().is_none());
     }

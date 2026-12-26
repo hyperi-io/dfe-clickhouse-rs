@@ -18,11 +18,11 @@
 //!
 //! # Coercions
 //!
-//! Coercions ClickHouse's JSONEachRow path cannot do server-side: epoch
-//! magnitude detection (ms/us/ns) and ISO-8601 'T'-separator handling for
-//! date/time types, hyphen-less UUID hex, and integer-to-dotted IPv4. Date-time
-//! text with no zone is UTC, and an offset (`Z`, `+HH`, `+HHMM`, `+HH:MM`) is
-//! applied, so the stored instant is the one the source named.
+//! Three coercions a server's JSONEachRow parser doesn't do by default: an epoch
+//! is read by its magnitude (s/ms/us/ns), a zone on date-time text (`Z`, `+HH`,
+//! `+HHMM`, `+HH:MM`) is applied, so the stored instant is the one the source
+//! named, and an integer is taken as an IPv4 address. Date-time text with no
+//! zone is UTC.
 //!
 //! A coercion that would lose information is an error, not a silent write: an
 //! out-of-range integer, a decimal past its backing width, an impossible
@@ -410,7 +410,7 @@ fn encode_point(value: &Value, col: &str, buf: &mut Vec<u8>) -> Result<(), Dynam
 // Wire helpers
 // ---------------------------------------------------------------------------
 
-/// The zero value for a non-Nullable column the row did not supply.
+/// The type's default, for a non-Nullable column the row did not supply.
 ///
 /// A type this encoder cannot write is rejected here too: a column is
 /// unsupported whether or not the row happens to carry a value for it.
@@ -438,6 +438,13 @@ fn write_default(pt: &ParsedType, col: &str, buf: &mut Vec<u8>) -> Result<(), Dy
             buf.resize(buf.len() + 16, 0);
             return Ok(());
         }
+        // The member with the lowest value, as the server has it. Zero need not
+        // be a member, and the server stores what it is sent unchecked.
+        TypeTag::Enum8 | TypeTag::Enum16 => {
+            let lowest = enum_members(&pt.raw).into_iter().map(|(_, n)| n).min();
+            let lowest = lowest.ok_or_else(|| enc_err(col, "enum type declares no members"))?;
+            return encode_typed(&Value::from(lowest), pt, col, buf);
+        }
         TypeTag::Variant | TypeTag::Dynamic | TypeTag::Unknown => {
             return Err(unsupported(col, pt));
         }
@@ -452,7 +459,7 @@ fn write_default(pt: &ParsedType, col: &str, buf: &mut Vec<u8>) -> Result<(), Dy
     Ok(())
 }
 
-fn enc_err(col: &str, msg: &str) -> DynamicError {
+pub(super) fn enc_err(col: &str, msg: &str) -> DynamicError {
     DynamicError::EncodingError {
         column: col.to_string(),
         message: msg.to_string(),
@@ -1191,7 +1198,7 @@ mod tests {
 
     #[test]
     fn bool_takes_a_whole_float_and_refuses_the_rest() {
-        // 1.0 parses as f64, so the old `as_i64().unwrap_or(0)` stored false.
+        // serde_json holds 1.0 as f64, which `as_i64` doesn't read.
         assert_eq!(enc(json!({"b": 1.0}), &[("b", "Bool")]), vec![1]);
         assert_eq!(enc(json!({"b": 0.0}), &[("b", "Bool")]), vec![0]);
 
@@ -1496,6 +1503,24 @@ mod tests {
             enc(json!({"e": "y"}), &[("e", "Enum16('x'=100, 'y'=200)")]),
             200i16.to_le_bytes()
         );
+    }
+
+    /// An omitted or null value takes the member with the lowest value, which
+    /// is ClickHouse's default for the type.
+    #[test]
+    fn an_enum_without_a_value_takes_its_lowest_member() {
+        for (ty, want) in [
+            ("Enum8('b' = 5, 'a' = -3)", (-3i8).to_le_bytes().to_vec()),
+            ("Enum8('a' = 1, 'b' = 2)", vec![1]),
+            (
+                "Enum16('x' = 300, 'y' = 200)",
+                200i16.to_le_bytes().to_vec(),
+            ),
+        ] {
+            for row in [json!({}), json!({ "e": null })] {
+                assert_eq!(enc(row.clone(), &[("e", ty)]), want, "{ty}: {row}");
+            }
+        }
     }
 
     #[test]

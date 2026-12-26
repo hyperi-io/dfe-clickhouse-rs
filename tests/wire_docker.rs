@@ -56,28 +56,32 @@ const CONTAINER_MEMORY_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 /// `.config/nextest.toml`'s test-group does the same job instead.
 static ONE_SERVER: Semaphore = Semaphore::const_new(1);
 
-/// Sockets `testcontainers` will find without `DOCKER_HOST` being set.
-const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
-
+/// Whether `testcontainers` finds a runtime: `DOCKER_HOST`, or one of the
+/// sockets it looks for. Podman's is not one of them, so a Podman host sets
+/// `DOCKER_HOST`.
 fn docker_endpoint_exists() -> bool {
-    if std::env::var_os("DOCKER_HOST").is_some() {
-        return true;
-    }
-    if DOCKER_SOCKETS.iter().any(|s| Path::new(s).exists()) {
-        return true;
-    }
-    std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| {
-        let dir = Path::new(&dir);
-        dir.join("docker.sock").exists() || dir.join("podman/podman.sock").exists()
-    })
+    let under = |var: &str, sockets: &[&str]| {
+        std::env::var_os(var)
+            .is_some_and(|dir| sockets.iter().any(|s| Path::new(&dir).join(s).exists()))
+    };
+    std::env::var_os("DOCKER_HOST").is_some()
+        || Path::new("/var/run/docker.sock").exists()
+        || under(
+            "XDG_RUNTIME_DIR",
+            &[".docker/run/docker.sock", "docker.sock"],
+        )
+        || under(
+            "HOME",
+            &[".docker/run/docker.sock", ".docker/desktop/docker.sock"],
+        )
 }
 
-/// Gate every test on a container runtime: a missing endpoint fails under
-/// `$CI`, so the suite cannot go missing there, and skips with a message
-/// anywhere else.
+/// Gate every test on a server the environment names or a container runtime:
+/// with neither it fails under `$CI`, so the suite cannot go missing there,
+/// and skips with a message anywhere else.
 macro_rules! require_docker {
     () => {
-        if !docker_endpoint_exists() {
+        if std::env::var_os("DFE_CH_WIRE_NATIVE_PORT").is_none() && !docker_endpoint_exists() {
             assert!(
                 std::env::var_os("CI").is_none(),
                 "CI runs the wire suite: no Docker endpoint (DOCKER_HOST unset, no socket)"
@@ -95,8 +99,10 @@ struct Server {
     native_port: u16,
     http_port: u16,
     /// Native protocol over TLS, the certificate valid for `localhost` only.
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     secure_port: u16,
     /// PEM of the CA that signed the server's certificate.
+    #[cfg_attr(not(feature = "tls"), allow(dead_code))]
     tls_ca: Vec<u8>,
 }
 
@@ -152,9 +158,9 @@ fn env_port(key: &str) -> Option<u16> {
 /// Start a server for ONE test, ready to answer on every port.
 ///
 /// Owned by the test and stopped when it returns. A `static` shared across
-/// the binary would be faster, and was the first shape of this: a `static` is
-/// never dropped at process exit, so every run left a server behind.
-/// `testcontainers`' `watchdog` does not cover a normal exit either.
+/// the binary is never dropped at process exit, and `testcontainers`'
+/// `watchdog` does not cover a normal exit, so it would leave the server
+/// running.
 async fn server() -> Server {
     if let Some(native_port) = env_port("DFE_CH_WIRE_NATIVE_PORT") {
         let server = Server {
@@ -205,9 +211,11 @@ async fn server() -> Server {
     let native_port = container.get_host_port_ipv4(9000).await.unwrap();
     let http_port = container.get_host_port_ipv4(8123).await.unwrap();
     let secure_port = container.get_host_port_ipv4(9440).await.unwrap();
+    // Not always this host: `DOCKER_HOST` can name another.
+    let host = container.get_host().await.unwrap().to_string();
     let server = Server {
         container: Some(container),
-        host: "127.0.0.1".into(),
+        host,
         native_port,
         http_port,
         secure_port,
@@ -228,6 +236,17 @@ impl Server {
     fn http(&self) -> UnifiedClient {
         UnifiedClient::Http(
             Client::default().with_url(format!("http://{}:{}", self.host, self.http_port)),
+        )
+    }
+
+    /// [`Self::http`] with a codec, which upstream's `test-util` feature turns
+    /// off.
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
+    fn http_with(&self, codec: clickhouse::Compression) -> UnifiedClient {
+        UnifiedClient::Http(
+            Client::default()
+                .with_url(format!("http://{}:{}", self.host, self.http_port))
+                .with_compression(codec),
         )
     }
 
@@ -268,10 +287,6 @@ struct Case {
     /// reason. The case is then asserted to FAIL, so fixing the codec fails
     /// this test until the marker is removed -- a marker cannot rot into a
     /// silently skipped type.
-    ///
-    /// Empty today. It earned its keep on the nested-prefix defect: four
-    /// shapes carried a marker, and each fix took one off by failing the
-    /// suite rather than passing quietly.
     known_broken: Option<&'static str>,
 }
 
@@ -421,14 +436,31 @@ async fn every_type_decodes_identically_on_both_transports() {
         }
     }
 
-    // Long enough that the offsets span many HTTP body chunks.
+    // Long enough that the offsets span many HTTP body chunks, and the last
+    // several 1 MiB LZ4 frames.
+    let over_http = [
+        ("http", http),
+        #[cfg(feature = "lz4")]
+        (
+            "http with LZ4",
+            server.http_with(clickhouse::Compression::Lz4),
+        ),
+        #[cfg(feature = "zstd")]
+        (
+            "http with zstd",
+            server.http_with(clickhouse::Compression::zstd()),
+        ),
+    ];
     for sql in [
         "SELECT [(number, '')] AS c FROM numbers(10000)",
         "SELECT range(number % 3) AS c FROM numbers(20000)",
         "SELECT map(number, number % 7) AS c FROM numbers(20000)",
+        "SELECT hex(sipHash128(number)) AS c FROM numbers(65000)",
     ] {
-        if let Err(e) = same_on_both(&tcp, &http, sql).await {
-            failures.push(format!("{sql}: {e}"));
+        for (name, http) in &over_http {
+            if let Err(e) = same_on_both(&tcp, http, sql).await {
+                failures.push(format!("{sql} over {name}: {e}"));
+            }
         }
     }
 
@@ -442,6 +474,25 @@ async fn every_type_decodes_identically_on_both_transports() {
     );
 }
 
+/// A window on each of two renderings from just before they first differ, or
+/// `None` when they are equal.
+fn first_difference(left: &str, right: &str) -> Option<(String, String)> {
+    let same = left
+        .bytes()
+        .zip(right.bytes())
+        .take_while(|(l, r)| l == r)
+        .count();
+    if same == left.len() && same == right.len() {
+        return None;
+    }
+    let window = |text: &str| -> String {
+        let from = same.saturating_sub(40);
+        let to = text.len().min(from + 120);
+        String::from_utf8_lossy(&text.as_bytes()[from..to]).into_owned()
+    };
+    Some((window(left), window(right)))
+}
+
 /// Read column `c` of `sql` on both transports and compare the two.
 async fn same_on_both(tcp: &UnifiedClient, http: &UnifiedClient, sql: &str) -> Result<(), String> {
     let over_tcp = tcp
@@ -453,11 +504,9 @@ async fn same_on_both(tcp: &UnifiedClient, http: &UnifiedClient, sql: &str) -> R
         .await
         .map_err(|e| format!("http SELECT failed: {e}"))?;
 
-    let (t, h) = (rendered(&over_tcp, "c")?, rendered(&over_http, "c")?);
-    if t == h {
-        Ok(())
-    } else {
-        Err(format!("tcp {t:.200} != http {h:.200}"))
+    match first_difference(&rendered(&over_tcp, "c")?, &rendered(&over_http, "c")?) {
+        None => Ok(()),
+        Some((t, h)) => Err(format!("tcp {t:?} != http {h:?}")),
     }
 }
 
@@ -1069,18 +1118,11 @@ async fn a_date_like_json_string_stays_a_string() {
     assert_eq!(read.get::<String>("at").unwrap(), ["String", "DateTime"]);
 }
 
-/// The JSON serialisation this crate does NOT decode, pinned as the clean
-/// error it is rather than left to surprise someone.
-///
-/// A `JSON` column reads with or without the string flag, which is what
-/// advertising 54473 bought.
-///
-/// Below the V2 gate (`ProtocolDefines.h:109`) a server sends Object `V1` --
-/// wire value 0, per `SerializationObject.h:37` -- and this decoder has no
-/// reader for it, so the flag was the only way through. At 54473 the server
-/// sends V2 instead, which it does read, so turning
-/// `output_format_native_write_json_as_string` off now yields the document
-/// rather than an error.
+/// A `JSON` column reads with or without the string flag,
+/// `output_format_native_write_json_as_string`. At revision 54473
+/// (`ProtocolDefines.h:109`) the server sends Object `V2`, which this decoder
+/// reads. It has no reader for `V1` (`SerializationObject.h:37`), which a
+/// server sends below that revision.
 #[tokio::test]
 async fn json_reads_with_or_without_the_string_flag() {
     const SQL: &str = r#"SELECT CAST('{"a":1}', 'JSON') AS doc"#;
@@ -1873,17 +1915,9 @@ async fn run_sparse_case(
                 .fetch_columns(&read(&dense))
                 .await
                 .map_err(|e| format!("dense SELECT failed: {e}"))?;
-            let (s, d) = (rendered(&over_sparse, "c")?, rendered(&over_dense, "c")?);
-            match s.bytes().zip(d.bytes()).position(|(a, b)| a != b) {
-                None if s.len() == d.len() => Ok(()),
-                at => {
-                    let at = at.unwrap_or(s.len().min(d.len())).saturating_sub(40);
-                    Err(format!(
-                        "sparse {:?} != dense {:?}",
-                        s.get(at..at + 120),
-                        d.get(at..at + 120)
-                    ))
-                }
+            match first_difference(&rendered(&over_sparse, "c")?, &rendered(&over_dense, "c")?) {
+                None => Ok(()),
+                Some((s, d)) => Err(format!("sparse {s:?} != dense {d:?}")),
             }
         }
     }
@@ -2332,6 +2366,20 @@ const COERCIONS: &[Coercion] = &[
         "concat(toString(a), '/', b)",
         &["7/d", "5/x"],
     ),
+    lands(
+        "an Enum8 without a value, beside the server's default",
+        "v Enum8('b' = 5, 'a' = -3)",
+        &[r"{}", r#"{"v": null}"#],
+        "concat(toString(v), '/', toString(defaultValueOfTypeName(toTypeName(v))))",
+        &["a/a", "a/a"],
+    ),
+    lands(
+        "an Enum16 without a value, beside the server's default",
+        "v Enum16('x' = 300, 'y' = 200)",
+        &[r"{}", r#"{"v": null}"#],
+        "concat(toString(v), '/', toString(defaultValueOfTypeName(toTypeName(v))))",
+        &["y/y", "y/y"],
+    ),
     refuses("UInt8 past its width", "v UInt8", &[r#"{"v": 256}"#]),
     refuses("Int8 past its width", "v Int8", &[r#"{"v": 200}"#]),
     refuses("a negative UInt32", "v UInt32", &[r#"{"v": -1}"#]),
@@ -2687,7 +2735,8 @@ async fn write_n_d(
 /// A defaulted column takes the row's value where the row carries one and the
 /// server's default where it does not, whichever shape the first row has. Over
 /// HTTP the batch is one INSERT per set of defaulted columns its rows carry,
-/// not one per change of set: three alternating rows are two INSERTs.
+/// not one per change of set: three alternating rows are two INSERTs, and three
+/// over TCP, which holds one open.
 #[tokio::test]
 async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     const ORDERS: [&[Option<&str>]; 2] = [
@@ -2698,7 +2747,7 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     require_docker!();
     let _one = ONE_SERVER.acquire().await.unwrap();
     let server = server().await;
-    let (tcp, http) = (server.tcp(), server.http());
+    let tcp = server.tcp();
     tcp.execute("CREATE DATABASE IF NOT EXISTS wire")
         .await
         .unwrap();
@@ -2711,12 +2760,26 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
             .with_setting("input_format_defaults_for_omitted_fields", "0"),
     );
 
+    let over_http = [
+        ("http", server.http()),
+        ("httpoff", http_defaults_off),
+        #[cfg(feature = "lz4")]
+        ("httplz4", server.http_with(clickhouse::Compression::Lz4)),
+    ];
+
+    // An environment-named server's log still holds the last run's INSERTs.
+    let began = tcp
+        .fetch_columns("SELECT toUnixTimestamp64Micro(now64(6)) AS t")
+        .await
+        .and_then(|c| c.get::<i64>("t"))
+        .unwrap()[0];
+    let clients: Vec<_> = over_http
+        .into_iter()
+        .chain([("tcp", tcp.clone())])
+        .collect();
+
     let mut failures = Vec::new();
-    for (name, client) in [
-        ("http", &http),
-        ("httpoff", &http_defaults_off),
-        ("tcp", &tcp),
-    ] {
+    for (name, client) in &clients {
         for (i, rows) in ORDERS.iter().enumerate() {
             let table = format!("defaults_{name}_{i}");
             tcp.execute(&format!(
@@ -2741,20 +2804,22 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     }
 
     tcp.execute("SYSTEM FLUSH LOGS").await.unwrap();
-    for (name, i) in ["http", "httpoff"]
-        .into_iter()
-        .flat_map(|name| (0..ORDERS.len()).map(move |i| (name, i)))
+    for (name, i) in clients
+        .iter()
+        .flat_map(|(name, _)| (0..ORDERS.len()).map(move |i| (*name, i)))
     {
+        let want = if name == "tcp" { 3 } else { 2 };
         let inserts = tcp
             .fetch_columns(&format!(
                 "SELECT count() AS c FROM system.query_log WHERE type = 'QueryFinish' \
+                 AND query_start_time_microseconds >= fromUnixTimestamp64Micro({began}) \
                  AND query LIKE 'INSERT INTO `wire`.`defaults_{name}_{i}`%'"
             ))
             .await
             .and_then(|c| c.get::<u64>("c"));
-        if !inserts.as_ref().is_ok_and(|c| *c == [2]) {
+        if !inserts.as_ref().is_ok_and(|c| *c == [want]) {
             failures.push(format!(
-                "{name} order {i}: INSERT count {inserts:?}, wanted 2"
+                "{name} order {i}: INSERT count {inserts:?}, wanted {want}"
             ));
         }
     }
@@ -2827,21 +2892,16 @@ async fn an_http_dynamic_insert_streams_before_it_ends() {
     assert_eq!(stored.unwrap(), [u64::from(ROWS)]);
 }
 
-/// A schema read hands the server the table name as a parameter, so names
-/// carrying a quote, a backslash, a tab, a newline or a CR find their own table over
-/// HTTP and TCP, and a name that is no table reads as an empty schema, not a
-/// server error. The table's and the column's comments come back as written.
+/// A schema read hands the server the table name as a parameter, so a name
+/// `sql::identifier` had to escape finds its own table over HTTP and TCP, and
+/// a name that is no table reads as an empty schema, not a server error. The
+/// comments come back as written, empty where there is none, and a byte that is
+/// not UTF-8 is replaced rather than failing the read.
 #[tokio::test]
 async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
     use dfe_clickhouse::dynamic::{DynamicError, fetch_dynamic_schema, fetch_dynamic_schema_tcp};
+    use dfe_clickhouse::sql;
 
-    // The table name, then the same name spelled in backquoted SQL.
-    const NAMES: [(&str, &str); 4] = [
-        (r"it's\a", r"it\'s\\a"),
-        ("tab\there", r"tab\there"),
-        ("line\nbreak", r"line\nbreak"),
-        ("cr\rhere", r"cr\rhere"),
-    ];
     const TABLE_COMMENT: &str = "the table's `comment`\twith a \\ in it";
     const COLUMN_COMMENT: &str = "@renamed('from\\to')\n";
 
@@ -2854,13 +2914,38 @@ async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
         .unwrap();
     let (http_client, tcp_client) = (http.as_http().unwrap(), tcp.as_tcp().unwrap());
 
+    let on_column = format!("COMMENT {}", sql::string(COLUMN_COMMENT));
+    let on_table = format!("COMMENT {}", sql::string(TABLE_COMMENT));
+    // (table, column's COMMENT clause, table's, comments read back)
+    let commented = |name| {
+        (
+            name,
+            &*on_column,
+            &*on_table,
+            (COLUMN_COMMENT, TABLE_COMMENT),
+        )
+    };
+    let tables = [
+        commented(r"it's\a"),
+        commented("back`tick"),
+        commented("tab\there"),
+        commented("line\nbreak"),
+        commented("cr\rhere"),
+        ("bare", "", "", ("", "")),
+        (
+            "latin_1",
+            r"COMMENT 'caf\xE9'",
+            r"COMMENT '\xFFt'",
+            ("caf\u{fffd}", "\u{fffd}t"),
+        ),
+    ];
+
     let mut failures = Vec::new();
-    for (name, sql_name) in NAMES {
+    for (name, on_column, on_table, (column, table)) in tables {
         tcp.execute(&format!(
-            "CREATE OR REPLACE TABLE wire.`{sql_name}` (n UInt32, s String COMMENT {column}) \
-             ENGINE = MergeTree ORDER BY n COMMENT {table}",
-            column = dfe_clickhouse::sql::string(COLUMN_COMMENT),
-            table = dfe_clickhouse::sql::string(TABLE_COMMENT),
+            "CREATE OR REPLACE TABLE wire.{} (n UInt32, s String {on_column}) \
+             ENGINE = MergeTree ORDER BY n {on_table}",
+            sql::identifier(name),
         ))
         .await
         .unwrap();
@@ -2871,7 +2956,7 @@ async fn a_schema_read_finds_a_table_whose_name_has_awkward_characters() {
                 for schema in [h, t] {
                     let of = |column| schema.column(column).map(|c| c.comment.as_str());
                     if (schema.comment.as_str(), of("n"), of("s"))
-                        != (TABLE_COMMENT, Some(""), Some(COLUMN_COMMENT))
+                        != (table, Some(""), Some(column))
                     {
                         failures.push(format!("{name:?}: wrong comments: {schema:?}"));
                     }
@@ -2923,8 +3008,133 @@ async fn a_transient_server_rejection_is_retriable_on_both_transports() {
             continue;
         }
         match write_n_d(client, &table, &[Some("second")]).await {
-            Err(e) if e.is_retriable() && e.to_string().contains("252") => {}
+            Err(e) if e.is_retriable() && e.server_code() == Some(252) => {}
             other => failures.push(format!("{name} second insert: {other:?}")),
+        }
+    }
+
+    server.stop().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A server rejection is classed by who is at fault, on both transports: rows
+/// a constraint or a view refuses are bad, a dropped table is a stale schema,
+/// and a full disk or a read-only login says nothing about the rows.
+#[tokio::test]
+async fn a_server_rejection_is_classed_by_who_is_at_fault() {
+    use dfe_clickhouse::dynamic::{DynamicError, DynamicSchemaCache};
+    use serde_json::json;
+
+    /// The class the rejection takes.
+    #[derive(Debug, Clone, Copy)]
+    enum Class {
+        Rows,
+        Schema,
+        Server,
+    }
+    // (case, code, class, table settings and columns, SQL run once the schema
+    // is cached). `{t}` is the table.
+    let cases = [
+        (
+            "constraint",
+            469,
+            Class::Rows,
+            "(n UInt32, v String, CONSTRAINT c CHECK v != 'bad') ENGINE = MergeTree ORDER BY n",
+            "SELECT 1",
+        ),
+        (
+            "view_throws",
+            395,
+            Class::Rows,
+            "(n UInt32, v String) ENGINE = MergeTree ORDER BY n",
+            "CREATE MATERIALIZED VIEW wire.{t}_mv ENGINE = Null AS \
+             SELECT throwIf(v = 'bad') AS x FROM wire.{t}",
+        ),
+        (
+            "view_parses",
+            6,
+            Class::Rows,
+            "(n UInt32, v String) ENGINE = MergeTree ORDER BY n",
+            "CREATE MATERIALIZED VIEW wire.{t}_mv ENGINE = Null AS \
+             SELECT toUInt32(v) AS x FROM wire.{t}",
+        ),
+        (
+            "dropped",
+            60,
+            Class::Schema,
+            "(n UInt32, v String) ENGINE = MergeTree ORDER BY n",
+            "DROP TABLE wire.{t} SYNC",
+        ),
+        (
+            "full_disk",
+            243,
+            Class::Server,
+            "(n UInt32, v String) ENGINE = MergeTree ORDER BY n",
+            "ALTER TABLE wire.{t} MODIFY SETTING \
+             min_free_disk_bytes_to_perform_insert = 1000000000000000000",
+        ),
+        (
+            "read_only",
+            164,
+            Class::Server,
+            "(n UInt32, v String) ENGINE = MergeTree ORDER BY n",
+            "SELECT 1",
+        ),
+    ];
+
+    require_docker!();
+    let _one = ONE_SERVER.acquire().await.unwrap();
+    let server = server().await;
+    let (tcp, http) = (server.tcp(), server.http());
+    let read_only = [
+        UnifiedClient::Http(
+            Client::default()
+                .with_url(format!("http://{}:{}", server.host, server.http_port))
+                .with_setting("readonly", "1"),
+        ),
+        UnifiedClient::Tcp(
+            TcpClient::new(format!("{}:{}", server.host, server.native_port))
+                .with_setting("readonly", "1"),
+        ),
+    ];
+    tcp.execute("CREATE DATABASE IF NOT EXISTS wire")
+        .await
+        .unwrap();
+
+    let mut failures = Vec::new();
+    for ((name, client), read_only) in [("http", &http), ("tcp", &tcp)].into_iter().zip(&read_only)
+    {
+        for (case, code, class, table_sql, then) in &cases {
+            let table = format!("fault_{name}_{case}");
+            tcp.execute(&format!("CREATE OR REPLACE TABLE wire.{table} {table_sql}"))
+                .await
+                .unwrap();
+            let cache = DynamicSchemaCache::new(Duration::from_secs(300));
+            if let Err(e) = write_n_v(client, &table, &cache, 0, json!("1")).await {
+                failures.push(format!("{name} {case}: priming insert: {e}"));
+                continue;
+            }
+            tcp.execute(&then.replace("{t}", &table)).await.unwrap();
+
+            let client = if *case == "read_only" {
+                read_only
+            } else {
+                client
+            };
+            let outcome = write_n_v(client, &table, &cache, 1, json!("bad")).await;
+            let right = outcome.as_ref().is_err_and(|e| {
+                let classed = match class {
+                    Class::Rows => matches!(e, DynamicError::EncodingError { .. }),
+                    Class::Schema => matches!(e, DynamicError::SchemaMismatch { .. }),
+                    Class::Server => matches!(e, DynamicError::Transport { .. }),
+                };
+                classed && e.server_code() == Some(*code)
+            });
+            if !right {
+                failures.push(format!(
+                    "{name} {case}: wanted {class:?} {code}: {outcome:?}"
+                ));
+            }
         }
     }
 
@@ -3005,9 +3215,9 @@ async fn a_changed_column_type_is_refused_as_drift_never_stored() {
             tcp.execute(&ddl(changed)).await.unwrap();
 
             match write_n_v(client, &table, &cache, 1, value.clone()).await {
-                Err(e @ DynamicError::SchemaMismatch { .. }) => {
-                    assert!(e.is_retriable(), "{name} {case}: {e}");
-                }
+                // Over TCP the client refuses it before the server can.
+                Err(e @ DynamicError::SchemaMismatch { .. })
+                    if e.is_retriable() && e.server_code() == (name == "http").then_some(117) => {}
                 other => failures.push(format!("{name} {case}: stale insert: {other:?}")),
             }
             if cache.get(&format!("wire.{table}")).is_some() {
@@ -3154,7 +3364,8 @@ async fn rows_of_only_defaults_land_as_the_defaults_over_http() {
 
 /// A failover list must verify each endpoint against its own host. The
 /// certificate is valid for `localhost` alone, and `127.0.0.1` stands in for
-/// a second host that the certificate does not name.
+/// a second host that the certificate does not name. Both have to reach the
+/// server, so the test skips one on another host.
 #[cfg(feature = "tls")]
 #[tokio::test]
 async fn tls_failover_verifies_each_endpoint_against_its_own_host() {
@@ -3163,6 +3374,11 @@ async fn tls_failover_verifies_each_endpoint_against_its_own_host() {
     require_docker!();
     let _one = ONE_SERVER.acquire().await.unwrap();
     let server = server().await;
+    if !matches!(&*server.host, "localhost" | "127.0.0.1" | "::1") {
+        eprintln!("skipped: the server is on {}, not this host", server.host);
+        server.stop().await;
+        return;
+    }
     let secure = server.secure_port;
     let down = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3195,7 +3411,12 @@ async fn tls_failover_verifies_each_endpoint_against_its_own_host() {
     server.stop().await;
 
     first_down.expect("the second endpoint verifies against its own name");
-    by_address.expect_err("a name the certificate does not carry is refused");
     overridden.expect("an explicit name holds for an endpoint given by address");
-    wrong_override.expect_err("an explicit name holds even when it is wrong");
+    for (what, refused) in [
+        ("a name the certificate does not carry", by_address),
+        ("an explicit name that is wrong", wrong_override),
+    ] {
+        let e = refused.expect_err(what).to_string();
+        assert!(e.to_lowercase().contains("certificate"), "{what}: {e}");
+    }
 }
