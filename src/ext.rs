@@ -47,7 +47,7 @@ impl ServerException {
         // Upstream's `collect_response` in `response.rs` writes the
         // `X-ClickHouse-Exception-Code` header as `Code: {code}` for a body that
         // is empty, not UTF-8, or fails mid-read.
-        if !body.contains('.') {
+        if !body.contains(['.', ',']) {
             return Some(Self {
                 code,
                 name: None,
@@ -239,6 +239,17 @@ mod tests {
             );
         }
         assert!(ServerException::parse(&Error::TimedOut).is_none());
+    }
+
+    /// The form older servers send, with no name tag.
+    #[test]
+    fn parse_reads_the_older_form() {
+        let old = "Code: 159, e.displayText() = DB::Exception: Timeout exceeded: elapsed 1.0 \
+                   seconds (version 20.8.2.3 (official build))";
+        let exc = ServerException::parse(&Error::BadResponse(old.into())).expect("a rejection");
+        assert_eq!(exc.code, 159);
+        assert_eq!(exc.message, "Timeout exceeded: elapsed 1.0 seconds");
+        assert!(exc.is_retriable());
     }
 
     /// Upstream's `collect_response` writes `Code: {header}` with no message

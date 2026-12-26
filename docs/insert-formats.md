@@ -63,13 +63,13 @@ Without either check a stale schema's bytes are read as the new type: "abc" sent
 
 Neither format has a per-row default. An INSERT names the required columns and the defaulted ones its rows supply, the server fills the rest from their DEFAULT expressions, and rows that supply a different set go to another INSERT. Up to four of those stay open at once, and a fifth set commits one of them first.
 
-Over HTTP that is the oldest. A TCP connection carries one INSERT at a time, so over TCP one of the four has the connection and the others hold their rows in memory. The one with the connection is committed when a fifth set arrives, or when another has a full block to send.
+Over HTTP that is the oldest. A TCP connection carries one INSERT at a time, so over TCP one of the four has the connection and the others hold their rows in memory. The one with the connection is committed when a fifth set arrives, or when another has a full block to send. With none connected, a fifth set commits the oldest.
 
 A batch given up on half way can therefore be partly stored, over either transport. Dropping the insert can't take back an INSERT that a later row committed, or blocks the server wrote from one still open.
 
 So an error late in a batch can follow rows the server has committed. The INSERT that failed may be stored as well: after a `DynamicError::Transport` from a write or from `end()` the server may have committed it without its answer reaching the client. Once a send or a commit fails, every later call on that insert returns the same error, so it never reports rows the server didn't take. Retry the whole batch where duplicates are harmless or the table deduplicates inserts: a `ReplicatedMergeTree`, or a `MergeTree` with `non_replicated_deduplication_window` set.
 
-Where the client sets `insert_deduplication_token`, each INSERT gets that token plus the defaulted columns its rows supply and a count of the earlier INSERTs with that set. The INSERTs of one batch then do not suppress each other, and a retry of the same rows in the same order, over the same transport, lands once. When a batch's rows carry more than one set of defaulted columns and fill more than one block, HTTP and TCP can group them into INSERTs differently, so a retry over the other transport can derive different tokens.
+Where the client sets `insert_deduplication_token`, each INSERT gets that token plus the defaulted columns its rows supply and a count of the earlier INSERTs with that set. The INSERTs of one batch then do not suppress each other, and a retry of the same rows in the same order, over the same transport, lands once. HTTP and TCP can group a batch with more than one set of defaulted columns into INSERTs differently, so a retry over the other transport can store rows twice, or have rows suppressed that were never stored.
 
 A row that supplies no column at all, on a table where every column has a default, goes over HTTP as `RowBinaryWithDefaults` with every column flagged, so no value crosses the wire. Over TCP such a row is rejected with `DynamicError::EncodingError`.
 

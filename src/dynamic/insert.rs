@@ -56,6 +56,8 @@ use super::schema::{DynamicSchema, DynamicSchemaCache, fetch_dynamic_schema};
 #[cfg(feature = "tcp")]
 use super::schema::{fetch_dynamic_schema_tcp, within};
 
+#[cfg(feature = "tcp")]
+use crate::native::encode::NativeBound;
 use crate::native::io::ClickHouseBytesWrite;
 #[cfg(feature = "tcp")]
 use crate::native::{ColumnSchema, encode_columns};
@@ -150,6 +152,8 @@ enum Backend {
         /// The cache the schema comes from, if any, so a mismatch drops the
         /// entry there.
         cache: Option<Arc<DynamicSchemaCache>>,
+        /// The caller named the schema, so a mismatch leaves it in place.
+        supplied: bool,
     },
 }
 
@@ -170,12 +174,13 @@ enum OpenSink {
     },
     #[cfg(feature = "tcp")]
     Tcp {
-        /// `None` until a block is sent, where another INSERT has the
-        /// connection.
+        /// `None` until a block is sent, past the first INSERT.
         session: Option<TcpInsertSession>,
         opening: Box<TcpOpening>,
         /// Native block headers for the insert columns, parsed once.
         native: Vec<ColumnSchema>,
+        /// What the rows can grow to in a Native block.
+        size: NativeBound,
         /// RowBinary rows held for the next Native block.
         block: RowBlock,
         /// Bound on handing over each block.
@@ -195,6 +200,7 @@ impl OpenSink {
                 session,
                 opening,
                 native,
+                size,
                 block,
                 bound,
             } => {
@@ -206,7 +212,7 @@ impl OpenSink {
                     // Boxed: it runs once per INSERT.
                     None => session.insert(Box::pin(opening.connect(full_table, *bound)).await?),
                 };
-                send_block(session, native, block, full_table, *bound).await
+                send_rows(session, native, *size, block, full_table, *bound).await
             }
         }
     }
@@ -301,12 +307,18 @@ impl RowBlock {
     /// Encode one row into a recycled buffer. A row that fails to encode, or
     /// that no block could carry, returns its buffer to the pool and leaves the
     /// block unchanged.
-    fn push(&mut self, row: &DynamicRow<'_>, native: &[ColumnSchema]) -> Result<(), DynamicError> {
+    fn push(
+        &mut self,
+        row: &DynamicRow<'_>,
+        native: &[ColumnSchema],
+        size: NativeBound,
+    ) -> Result<(), DynamicError> {
         let mut buf = self.spare.pop().unwrap_or_default();
         buf.clear();
         let encoded = row.encode_into(&mut buf);
         let fits = encoded.and_then(|()| {
-            check_row_size(std::slice::from_ref(&buf), native, MAX_INSERT_BLOCK_BYTES)
+            let row = std::slice::from_ref(&buf);
+            check_row_size(row, native, size, MAX_INSERT_BLOCK_BYTES)
         });
         if let Err(e) = fits {
             self.spare.push(buf);
@@ -403,6 +415,7 @@ impl DynamicInsert {
         let backend = Backend::Tcp {
             client,
             cache: None,
+            supplied: true,
         };
         Self::new(backend, database, table, Some(schema))
     }
@@ -419,6 +432,7 @@ impl DynamicInsert {
         let backend = Backend::Tcp {
             client,
             cache: Some(schema_cache),
+            supplied: false,
         };
         Self::new(backend, database, table, None)
     }
@@ -627,16 +641,18 @@ impl DynamicInsert {
                     headers,
                 });
                 let bound = self.timeouts.send;
-                // Opened with its first row where it can be, so a server that
-                // takes no rows fails the first write.
-                let session = if self.active.iter().any(|a| a.sink.is_connected()) {
-                    None
-                } else {
+                // The first is opened with its first row, so a server that takes
+                // no rows fails the first write. A later one waits for a block,
+                // because the INSERT with the connection is the next to go.
+                let session = if self.opened.is_empty() {
                     Some(opening.connect(&self.full_table(), bound).await?)
+                } else {
+                    None
                 };
                 OpenSink::Tcp {
                     session,
                     opening,
+                    size: NativeBound::of(&native),
                     native,
                     block: RowBlock::default(),
                     bound,
@@ -766,8 +782,13 @@ impl DynamicInsert {
                 chunk.len() >= FLUSH_BYTES
             }
             #[cfg(feature = "tcp")]
-            OpenSink::Tcp { block, native, .. } => {
-                block.push(&dynamic_row, native)?;
+            OpenSink::Tcp {
+                block,
+                native,
+                size,
+                ..
+            } => {
+                block.push(&dynamic_row, native, *size)?;
                 block.is_full(TcpClient::DEFAULT_INSERT_BLOCK_ROWS)
             }
         };
@@ -810,10 +831,10 @@ impl DynamicInsert {
     /// # Errors
     ///
     /// Returns [`DynamicError`] if the server rejects the insert, or the error
-    /// of an earlier write that lost rows. After any of them an INSERT that
-    /// went before may have stored its rows, and after a retriable one so may
-    /// the INSERT that failed. A retry can then store them twice, and the same
-    /// goes for dropping this future before it ends.
+    /// of an earlier write that lost rows. After any of them some of the rows
+    /// may be stored, by an INSERT that went before or by the one that failed.
+    /// Sending them again can store those twice, and the same goes for dropping
+    /// this future before it ends.
     pub async fn end(mut self) -> Result<u64, DynamicError> {
         self.intact()?;
         let outcome = self.commit().await;
@@ -872,22 +893,23 @@ impl DynamicInsert {
         outcome
     }
 
-    /// Invalidate the cached schema, forcing a re-fetch on the next insert.
-    /// Over TCP this insert keeps the schema it was opened with, and drops the
-    /// entry in the cache [`Self::with_schema_cache`] named, if one.
+    /// Invalidate the cached schema, so the next write or insert reads the table
+    /// again. An insert opened with a schema of the caller's keeps it, and drops
+    /// the entry in the cache [`Self::with_schema_cache`] named, if one.
     pub fn invalidate_schema(&mut self) {
         let full = self.full_table();
-        match &self.backend {
-            Backend::Http { cache, .. } => {
-                cache.invalidate(&full);
-                self.schema = None;
-            }
+        let (cache, supplied) = match &self.backend {
+            Backend::Http { cache, .. } => (Some(cache), false),
             #[cfg(feature = "tcp")]
-            Backend::Tcp { cache, .. } => {
-                if let Some(cache) = cache {
-                    cache.invalidate(&full);
-                }
-            }
+            Backend::Tcp {
+                cache, supplied, ..
+            } => (cache.as_ref(), *supplied),
+        };
+        if let Some(cache) = cache {
+            cache.invalidate(&full);
+        }
+        if !supplied {
+            self.schema = None;
         }
     }
 
@@ -927,60 +949,63 @@ async fn send_chunk(
         .map_err(|e| classify_error(full_table, e))
 }
 
-/// Transpose the buffered RowBinary rows into one Native block and send it,
-/// within `bound`.
+/// Transpose the buffered RowBinary rows into Native blocks and send them, each
+/// within `bound`. It is one block unless the rows could grow past the
+/// connection's cap.
 #[cfg(feature = "tcp")]
-async fn send_block(
+async fn send_rows(
     session: &TcpInsertSession,
     native: &[ColumnSchema],
+    size: NativeBound,
     block: &mut RowBlock,
     full_table: &str,
     bound: Option<Duration>,
 ) -> Result<(), DynamicError> {
-    let bytes = encode_columns(&block.rows, native, session.server_revision)
-        .map_err(|e| unencodable(&e))?;
-    check_block_size(bytes.len())?;
-    let rows = block.rows.len() as u64;
+    let mut rest = block.rows.as_slice();
+    while !rest.is_empty() {
+        let (rows, later) = rest.split_at(rows_that_fit(rest, size, MAX_INSERT_BLOCK_BYTES));
+        rest = later;
+        let bytes =
+            encode_columns(rows, native, session.server_revision).map_err(|e| unencodable(&e))?;
+        let sending = session.send_block(bytes, native.len() as u64, rows.len() as u64);
+        within(bound, sending)
+            .await
+            .map_err(|e| classify_error(full_table, e))?;
+    }
     block.recycle();
-    within(bound, session.send_block(bytes, native.len() as u64, rows))
-        .await
-        .map_err(|e| classify_error(full_table, e))
+    Ok(())
 }
 
-/// The most the Native form of a block can add to its rows: a one-byte empty
-/// array becomes an eight-byte offset, and a one-byte string an entry and an
-/// index of a dictionary.
+/// How many of `rows` one block of `cap` bytes is sure to hold, and at least
+/// one, which [`check_row_size`] has let through.
 #[cfg(feature = "tcp")]
-const NATIVE_GROWTH: usize = 32;
+fn rows_that_fit(rows: &[Vec<u8>], size: NativeBound, cap: usize) -> usize {
+    let mut bytes = 0;
+    let fit = rows.iter().take_while(|row| {
+        bytes += row.len();
+        size.bytes(bytes) <= cap
+    });
+    fit.count().max(1)
+}
 
-/// Refuse a row that alone leaves a block of up to `cap` bytes no room for the
-/// rows it can hold beside it. Only a row wide enough to matter is measured.
+/// Refuse a row that no block of `cap` bytes can carry. It is encoded to find
+/// out only where it could grow that far.
 #[cfg(feature = "tcp")]
 fn check_row_size(
     row: &[Vec<u8>],
     native: &[ColumnSchema],
+    size: NativeBound,
     cap: usize,
 ) -> Result<(), DynamicError> {
-    if row.iter().map(Vec::len).sum::<usize>() <= cap / NATIVE_GROWTH {
+    if size.bytes(row.iter().map(Vec::len).sum()) <= cap {
         return Ok(());
     }
-    let bytes = encode_columns(row, native, 0)
+    // The newest revision, whose blocks are the largest.
+    let bytes = encode_columns(row, native, u64::MAX)
         .map_err(|e| unencodable(&e))?
         .len();
-    let room = cap - cap / 8;
-    if bytes > room {
-        let why = format!("a row of {bytes} bytes is over the {room} byte cap");
-        return Err(enc_err("", &why));
-    }
-    Ok(())
-}
-
-/// Refuse a block past the connection's cap, which [`check_row_size`] leaves
-/// none to be.
-#[cfg(feature = "tcp")]
-fn check_block_size(bytes: usize) -> Result<(), DynamicError> {
-    if bytes > MAX_INSERT_BLOCK_BYTES {
-        let why = format!("a block of {bytes} bytes is over the {MAX_INSERT_BLOCK_BYTES} byte cap");
+    if bytes > cap {
+        let why = format!("a row of {bytes} bytes is over the {cap} byte cap");
         return Err(enc_err("", &why));
     }
     Ok(())
@@ -1083,15 +1108,20 @@ fn check_server_types(
     Ok(())
 }
 
-/// The server exception codes that say the table is not what the cached schema
-/// says it is, and that no value in a row can raise.
-const STALE_SCHEMA: [i32; 7] = [
+/// The server exception codes that say the table, or a view on it, is not what
+/// the insert was built for, and that no value in a row can raise. 10
+/// (`NOT_FOUND_COLUMN_IN_BLOCK`) is not one: a JSON value read as a named
+/// `Tuple` raises it.
+const STALE_SCHEMA: [i32; 10] = [
+    7,   // INCORRECT_NUMBER_OF_COLUMNS
     8,   // THERE_IS_NO_COLUMN
     16,  // NO_SUCH_COLUMN_IN_TABLE
+    20,  // NUMBER_OF_COLUMNS_DOESNT_MATCH
     44,  // ILLEGAL_COLUMN
     47,  // UNKNOWN_IDENTIFIER
     60,  // UNKNOWN_TABLE: dropped or renamed since the schema was cached
     81,  // UNKNOWN_DATABASE
+    122, // INCOMPATIBLE_COLUMNS
     218, // TABLE_IS_DROPPED
 ];
 
@@ -1320,6 +1350,7 @@ mod tests {
         for (code, message, want) in [
             (469, "Constraint violated", "rows"),
             (6, "Cannot parse string", "rows"),
+            (10, "Tuple doesn't have element with name 'x'", "rows"),
             (70, "Cannot convert", "rows"),
             (160, "Estimated query execution time is too long", "rows"),
             (117, "Cannot parse JSON object", "rows"),
@@ -1331,6 +1362,9 @@ mod tests {
             (47, "Missing columns: 'nope'", "schema"),
             (60, "Table does not exist", "schema"),
             (81, "Database does not exist", "schema"),
+            (7, "Incorrect number of columns", "schema"),
+            (20, "Number of columns doesn't match", "schema"),
+            (122, "Block structure mismatch", "schema"),
             (218, "Table is dropped", "schema"),
             (252, "Too many parts", "server"),
             (164, "Cannot execute in readonly mode", "server"),
@@ -1361,32 +1395,101 @@ mod tests {
         }
     }
 
-    /// A row that leaves the block no room is refused before it is counted, so
-    /// the rows beside it still land.
+    /// A row is refused only where no block carries it, before it is counted, and
+    /// the cap is on its Native form: a NULL is one byte in RowBinary.
     #[cfg(feature = "tcp")]
     #[test]
-    fn a_row_over_the_cap_is_refused_alone() {
-        let native = native_of(&[("s", "String")]);
-        let row = |bytes: usize| {
+    fn a_row_is_refused_only_where_no_block_carries_it() {
+        let cap = 64 * 1024;
+        let check = |ty: &str, row: Vec<u8>| {
+            let native = native_of(&[("v", ty)]);
+            check_row_size(&[row], &native, NativeBound::of(&native), cap)
+        };
+        let string = |bytes: usize| {
             let mut row = Vec::new();
             row.put_string("x".repeat(bytes).as_bytes());
-            vec![row]
+            row
         };
-        let cap = 64 * 1024;
-        assert!(check_row_size(&row(100), &native, cap).is_ok());
-        assert!(check_row_size(&row(cap / 2), &native, cap).is_ok());
-        let e = check_row_size(&row(cap), &native, cap).unwrap_err();
-        assert!(matches!(e, DynamicError::EncodingError { .. }), "{e:?}");
+        let nulls = |count: u8| [vec![count], vec![1; count.into()]].concat();
+        // Two lengths, two names, the flag and the text's own length.
+        let header = 1 + 1 + 1 + 6 + 1 + 3;
+        for (ty, row, fits) in [
+            ("String", string(100), true),
+            ("String", string(cap - header), true),
+            ("String", string(cap - header + 1), false),
+            ("Array(Nullable(FixedString(1000)))", nulls(60), true),
+            ("Array(Nullable(FixedString(1000)))", nulls(70), false),
+        ] {
+            let outcome = check(ty, row);
+            assert_eq!(outcome.is_ok(), fits, "{ty}: {outcome:?}");
+            if let Err(e) = outcome {
+                assert!(matches!(e, DynamicError::EncodingError { .. }), "{e:?}");
+            }
+        }
     }
 
-    /// The connection takes a block of exactly the cap, and a larger one is
-    /// the row's fault before it is sent.
+    /// Rows that could grow past the cap together go out in more than one block,
+    /// and no block they make is over it.
     #[cfg(feature = "tcp")]
     #[test]
-    fn a_block_over_the_cap_is_a_bad_row() {
-        assert!(check_block_size(MAX_INSERT_BLOCK_BYTES).is_ok());
-        let e = check_block_size(MAX_INSERT_BLOCK_BYTES + 1).unwrap_err();
-        assert!(!e.is_retriable(), "{e:?}");
+    fn rows_are_split_before_a_block_passes_the_cap() {
+        let cap = 64 * 1024;
+        let native = native_of(&[("n", "UInt64"), ("v", "Nullable(FixedString(1000))")]);
+        let size = NativeBound::of(&native);
+        // Nine bytes each here, and over a thousand in a block.
+        let rows = vec![vec![0, 0, 0, 0, 0, 0, 0, 0, 1]; 500];
+        let mut rest = rows.as_slice();
+        let mut blocks = 0;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(rows_that_fit(rest, size, cap));
+            assert!(encode_columns(now, &native, u64::MAX).unwrap().len() <= cap);
+            rest = later;
+            blocks += 1;
+        }
+        assert!(blocks > 1);
+
+        // One the bound can't vouch for goes alone.
+        let wide = vec![vec![0; 1009]; 3];
+        assert_eq!(rows_that_fit(&wide, size, cap), 1);
+        // And an ordinary flush is one block.
+        let native = native_of(&[("s", "LowCardinality(Nullable(String))")]);
+        let rows = vec![vec![0, 1, b'x']; FLUSH_BYTES / 3 + 1];
+        let fit = rows_that_fit(&rows, NativeBound::of(&native), MAX_INSERT_BLOCK_BYTES);
+        assert_eq!(fit, rows.len());
+    }
+
+    /// The bound a block is sized by holds for every type the encoder writes,
+    /// for one row and for many, and for a dictionary with no value twice.
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn no_block_outgrows_its_bound() {
+        for (ty, value, ..) in stored_forms() {
+            let columns = [ColumnDef::new("v", ty)];
+            let native = native_of(&[("v", ty)]);
+            let size = NativeBound::of(&native);
+            for row in [json!({ "v": value }), json!({})] {
+                let row = DynamicRow::new(row.as_object().unwrap(), &columns);
+                let row = row.encode().unwrap();
+                for count in [1, 300] {
+                    let rows = vec![row.clone(); count];
+                    let block = encode_columns(&rows, &native, u64::MAX).unwrap().len();
+                    let bound = size.bytes(count * row.len());
+                    assert!(block <= bound, "{ty} x {count}: {block} over {bound}");
+                }
+            }
+        }
+
+        let native = native_of(&[("v", "LowCardinality(String)")]);
+        let rows: Vec<Vec<u8>> = (0..70_000)
+            .map(|n: u32| {
+                let mut row = Vec::new();
+                row.put_string(n.to_string().as_bytes());
+                row
+            })
+            .collect();
+        let block = encode_columns(&rows, &native, u64::MAX).unwrap().len();
+        let bound = NativeBound::of(&native).bytes(rows.iter().map(Vec::len).sum());
+        assert!(block <= bound, "{block} over {bound}");
     }
 
     /// A failure without a server code says nothing about the rows, whatever its
@@ -1985,30 +2088,41 @@ mod tests {
         }
     }
 
-    /// A TCP insert opened from a cached schema drops that cache entry on a
-    /// mismatch, so the retry reads the table again rather than the stale
-    /// schema until its TTL.
+    /// A schema mismatch over TCP drops the cache entry, so the retry reads the
+    /// table again rather than the stale schema until its TTL. A retry on the
+    /// same insert does too, unless the caller named the schema.
     #[cfg(feature = "unified")]
     #[tokio::test]
-    async fn a_tcp_mismatch_drops_the_cached_schema_it_opened_from() {
-        let cache = DynamicSchemaCache::new(std::time::Duration::from_secs(300));
-        cache.insert("db.t", Arc::new(schema()));
-        // A cache hit, so nothing is read from this address.
-        let client = crate::unified::UnifiedClient::Tcp(TcpClient::new("127.0.0.1:9"));
-        let mut insert = client
-            .dynamic_insert("db", "t", Arc::clone(&cache))
-            .await
-            .expect("opens from the cache");
-        let mismatch = Err(DynamicError::SchemaMismatch {
-            table: "db.t".into(),
-            message: "drift".into(),
-            code: None,
-        });
-        assert!(insert.after(mismatch).is_err());
-        assert!(
-            cache.get("db.t").is_none(),
-            "the stale schema is still cached"
-        );
+    async fn a_tcp_mismatch_drops_the_cached_schema() {
+        let cached = Arc::new(schema());
+        // Nothing listens here, and a cache hit reads nothing.
+        let client = TcpClient::new("127.0.0.1:9");
+        for named in [false, true] {
+            let cache = DynamicSchemaCache::new(std::time::Duration::from_secs(300));
+            cache.insert("db.t", Arc::clone(&cached));
+            let mut insert = if named {
+                DynamicInsert::tcp(client.clone(), "db", "t", Arc::clone(&cached))
+                    .with_schema_cache(Arc::clone(&cache))
+            } else {
+                crate::unified::UnifiedClient::Tcp(client.clone())
+                    .dynamic_insert("db", "t", Arc::clone(&cache))
+                    .await
+                    .expect("nothing is read")
+            };
+            let row = json!({ "id": 1 });
+            let unsent = insert.write_map(row.as_object().unwrap()).await;
+            assert!(unsent.is_err(), "nothing listens");
+            assert!(insert.schema().is_some(), "taken from the cache");
+
+            let mismatch = Err(DynamicError::SchemaMismatch {
+                table: "db.t".into(),
+                message: "drift".into(),
+                code: None,
+            });
+            assert!(insert.after(mismatch).is_err());
+            assert!(cache.get("db.t").is_none(), "the stale one is still cached");
+            assert_eq!(insert.schema().is_some(), named);
+        }
     }
 
     /// A schema mismatch drops the cached schema by default, and keeps it with
@@ -2138,6 +2252,7 @@ mod tests {
     fn a_block_flushes_on_bytes_long_before_the_row_cap() {
         let columns = [ColumnDef::new("s", "String")];
         let native = native_of(&[("s", "String")]);
+        let size = NativeBound::of(&native);
         let wide = "x".repeat(64 * 1024);
         let row = json!({ "s": wide }).as_object().unwrap().clone();
 
@@ -2145,7 +2260,7 @@ mod tests {
         let mut pushed = 0u64;
         while !block.is_full(TcpClient::DEFAULT_INSERT_BLOCK_ROWS) {
             block
-                .push(&DynamicRow::new(&row, &columns), &native)
+                .push(&DynamicRow::new(&row, &columns), &native, size)
                 .expect("a String column always encodes");
             pushed += 1;
             assert!(pushed < 1_000, "the byte trigger never fired");
@@ -2161,12 +2276,13 @@ mod tests {
     fn recycling_a_block_reuses_the_buffers_and_resets_the_byte_count() {
         let columns = [ColumnDef::new("s", "String")];
         let native = native_of(&[("s", "String")]);
+        let size = NativeBound::of(&native);
         let row = json!({"s": "abc"}).as_object().unwrap().clone();
 
         let mut block = RowBlock::default();
         for _ in 0..4 {
             block
-                .push(&DynamicRow::new(&row, &columns), &native)
+                .push(&DynamicRow::new(&row, &columns), &native, size)
                 .unwrap();
         }
         assert_eq!(block.rows.len(), 4);
@@ -2178,7 +2294,7 @@ mod tests {
         assert_eq!(block.spare.len(), 4);
 
         block
-            .push(&DynamicRow::new(&row, &columns), &native)
+            .push(&DynamicRow::new(&row, &columns), &native, size)
             .unwrap();
         assert_eq!(block.rows.len(), 1);
         assert_eq!(block.rows[0], vec![3, b'a', b'b', b'c']);
@@ -2191,16 +2307,17 @@ mod tests {
     fn a_rejected_row_leaves_the_block_unchanged() {
         let columns = [ColumnDef::new("a", "UInt8"), ColumnDef::new("b", "UInt8")];
         let native = native_of(&[("a", "UInt8"), ("b", "UInt8")]);
+        let size = NativeBound::of(&native);
         let good = json!({"a": 1, "b": 2}).as_object().unwrap().clone();
         let bad = json!({"a": 1, "b": 300}).as_object().unwrap().clone();
 
         let mut block = RowBlock::default();
         block
-            .push(&DynamicRow::new(&good, &columns), &native)
+            .push(&DynamicRow::new(&good, &columns), &native, size)
             .unwrap();
         assert!(
             block
-                .push(&DynamicRow::new(&bad, &columns), &native)
+                .push(&DynamicRow::new(&bad, &columns), &native, size)
                 .is_err()
         );
 

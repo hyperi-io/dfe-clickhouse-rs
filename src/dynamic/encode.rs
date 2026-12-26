@@ -281,15 +281,8 @@ fn encode_typed(
             let v = narrow::<i16>(as_i64(value, col)?, col, "Int16")?;
             buf.extend_from_slice(&v.to_le_bytes());
         }
-        TypeTag::Enum8 => {
-            let v = enum_discriminant(value, &pt.raw, col)?;
-            let v = i8::try_from(v).map_err(|_| enc_err(col, "Enum8 value out of range"))?;
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        TypeTag::Enum16 => {
-            let v = enum_discriminant(value, &pt.raw, col)?;
-            let v = i16::try_from(v).map_err(|_| enc_err(col, "Enum16 value out of range"))?;
-            buf.extend_from_slice(&v.to_le_bytes());
+        TypeTag::Enum8 | TypeTag::Enum16 => {
+            put_discriminant(enum_discriminant(value, &pt.raw, col)?, pt, col, buf)?;
         }
         TypeTag::Int32 => {
             let v = narrow::<i32>(as_i64(value, col)?, col, "Int32")?;
@@ -439,9 +432,7 @@ fn write_default(pt: &ParsedType, col: &str, buf: &mut Vec<u8>) -> Result<(), Dy
         TypeTag::Enum8 | TypeTag::Enum16 => {
             let lowest = enum_members(&pt.raw).into_iter().map(|(_, n)| n).min();
             let lowest = lowest.ok_or_else(|| enc_err(col, "enum type declares no members"))?;
-            let width = pt.fixed_byte_size().unwrap_or(1);
-            buf.extend_from_slice(&lowest.to_le_bytes()[..width]);
-            return Ok(());
+            return put_discriminant(lowest, pt, col, buf);
         }
         TypeTag::Variant | TypeTag::Dynamic | TypeTag::Unknown => {
             return Err(unsupported(col, pt));
@@ -915,6 +906,21 @@ fn enum_discriminant(value: &Value, type_str: &str, col: &str) -> Result<i64, Dy
     }
 }
 
+/// Write an enum's `value` in the width of its type.
+fn put_discriminant(
+    value: i64,
+    pt: &ParsedType,
+    col: &str,
+    buf: &mut Vec<u8>,
+) -> Result<(), DynamicError> {
+    if pt.tag == TypeTag::Enum8 {
+        buf.extend_from_slice(&narrow::<i8>(value, col, "Enum8")?.to_le_bytes());
+    } else {
+        buf.extend_from_slice(&narrow::<i16>(value, col, "Enum16")?.to_le_bytes());
+    }
+    Ok(())
+}
+
 /// The members of the `Enum8(...)` / `Enum16(...)` in `type_str`, wrapped or
 /// not (`Nullable(Enum8(...))`), as `(name, value)`. Members read
 /// `'name' = 1`, with `\'` and `\\` escapes inside the quotes, and a label
@@ -958,35 +964,37 @@ fn enum_members(type_str: &str) -> Vec<(String, i64)> {
 // UUID / IP
 // ---------------------------------------------------------------------------
 
-/// The 32 hex digits of a UUID written `8-4-4-4-12` or without hyphens, bare or
-/// in braces. `None` for any other text: skipping a stray character could give
+/// The value of a UUID written `8-4-4-4-12` or without hyphens, bare or in
+/// braces. `None` for any other text: skipping a stray character could give
 /// another valid UUID.
-fn uuid_digits(text: &str) -> Option<String> {
+fn uuid_value(text: &str) -> Option<u128> {
     let bare = text
         .strip_prefix('{')
         .and_then(|t| t.strip_suffix('}'))
-        .unwrap_or(text);
-    let hex = if bare.len() == 36 {
-        let groups: Vec<&str> = bare.split('-').collect();
-        groups
-            .iter()
-            .map(|g| g.len())
-            .eq([8, 4, 4, 4, 12])
-            .then(|| groups.concat())?
-    } else {
-        bare.to_string()
-    };
-    (hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+        .unwrap_or(text)
+        .as_bytes();
+    let hyphenated = bare.len() == 36;
+    if !hyphenated && bare.len() != 32 {
+        return None;
+    }
+    let mut value = 0;
+    for (i, &b) in bare.iter().enumerate() {
+        if hyphenated && matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return None;
+            }
+        } else {
+            value = value << 4 | u128::from(char::from(b).to_digit(16)?);
+        }
+    }
+    Some(value)
 }
 
 fn encode_uuid(value: &Value, col: &str, buf: &mut Vec<u8>) -> Result<(), DynamicError> {
     let text = value_to_str(value);
-    let hex = uuid_digits(text.trim()).ok_or_else(|| enc_err(col, "invalid UUID"))?;
+    let uuid = uuid_value(text.trim()).ok_or_else(|| enc_err(col, "invalid UUID"))?;
     // ClickHouse RowBinary UUID: two little-endian u64, high word first.
-    let high = u64::from_str_radix(&hex[..16], 16).map_err(|_| enc_err(col, "invalid UUID hex"))?;
-    let low = u64::from_str_radix(&hex[16..], 16).map_err(|_| enc_err(col, "invalid UUID hex"))?;
-    buf.extend_from_slice(&high.to_le_bytes());
-    buf.extend_from_slice(&low.to_le_bytes());
+    buf.extend_from_slice(&uuid.rotate_left(64).to_le_bytes());
     Ok(())
 }
 
@@ -1493,6 +1501,7 @@ mod tests {
             "",
             "12345678-1234-5678-1234-56781234567",
             "x12345678-1234-5678-1234-567812345678",
+            "1234567-81234-5678-1234-567812345678",
             "12345678-1234-5678-1234-567812345678 or so",
             "12345678-1234-5678-1234-56781234567g",
             "1234-56781234-5678-1234-567812345678",
@@ -1620,6 +1629,18 @@ mod tests {
             matches!(e, DynamicError::EncodingError { .. }),
             "got: {e:?}"
         );
+    }
+
+    /// A member that does not fit its type is an error, given or defaulted, not
+    /// the low bytes of it.
+    #[test]
+    fn an_enum_member_out_of_range_is_refused() {
+        for ty in ["Enum8('a' = 300)", "Enum16('a' = 70000)"] {
+            for row in [json!({ "e": "a" }), json!({})] {
+                let e = enc_err_of(row.clone(), &[("e", ty)]);
+                assert!(e.to_string().contains("out of range"), "{ty} {row}: {e:?}");
+            }
+        }
     }
 
     /// The server stores whatever discriminant it is sent, so a value that is

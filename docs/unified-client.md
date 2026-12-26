@@ -85,8 +85,8 @@ Test `DynamicError::is_retriable()`, not the variant:
 ```rust,ignore
 match insert.end().await {
     Ok(rows) => println!("stored {rows} rows"),
-    // Some of the batch may be stored on either arm: an INSERT before the one
-    // that failed can have landed, and after a retriable error so can that one.
+    // Some of the batch may be stored on either arm, by an INSERT before the
+    // one that failed or by blocks of that one.
     Err(e) if e.is_retriable() => retry(batch, e),
     Err(e) => dead_letter(batch, e),
 }
@@ -107,7 +107,11 @@ What each variant means, over either transport:
 
 `Error::server_code` and `DynamicError::server_code` return the server's exception code on either transport. The crate never retries an insert, so the caller does, with the whole batch.
 
-`Error::is_retriable_code` holds the rule: a code is retriable only where no value in a row can raise it. A dead letter keeps its rows, but a batch retried for ever stops its table, so a code a value can raise, or one this crate doesn't know, reads as `EncodingError`. Some retriable codes wait for someone to act: a rejected login, a missing grant, a full disk (243) or a dropped table (60). Back off between attempts, and alert.
+`Error::is_retriable_code` holds the rule: a code is retriable only where no value in a row can raise it. A dead letter keeps its rows, but a batch retried for ever stops its table, so a code a value can raise, or one this crate doesn't know, reads as `EncodingError`.
+
+The exception is a server short of time or memory (159, 173 and 241). Every batch raises those while it lasts, but one very large row can too, so cap the attempts or split the batch.
+
+Some retriable codes wait for someone to act: a rejected login, a missing grant, a full disk (243) or a dropped table (60). Back off between attempts, and alert.
 
 Two codes mean two things, and the message tells them apart. 117 (`INCORRECT_DATA`) is `SchemaMismatch` where the table no longer has a type the insert declared, and `EncodingError` where a `JSON` column rejects a document. 252 (`TOO_MANY_PARTS`) is `Transport`, except for one INSERT over the partition limit, which fails until its rows are split.
 

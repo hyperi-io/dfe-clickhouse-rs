@@ -3150,6 +3150,130 @@ async fn a_server_rejection_is_classed_by_who_is_at_fault() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Both transports send a batch as the same INSERTs: rows that alternate between
+/// two late sets of defaulted columns are not one INSERT each. The second batch
+/// fills a block of a set that has no connection, which TCP hands over.
+#[tokio::test]
+async fn both_transports_group_a_batch_the_same_way() {
+    use dfe_clickhouse::dynamic::DynamicSchemaCache;
+    use serde_json::{Map, Value};
+
+    const WIDE: usize = 600 * 1024;
+    // Which of three defaulted columns each row supplies, as bits, and how wide
+    // its value is.
+    let batches: [(&str, &[(u8, usize)], Option<u64>); 2] = [
+        (
+            "late_sets",
+            &[
+                (0, 1),
+                (1, 1),
+                (2, 1),
+                (3, 1),
+                (4, 1),
+                (5, 1),
+                (4, 1),
+                (5, 1),
+                (4, 1),
+                (0, 1),
+            ],
+            Some(7),
+        ),
+        (
+            "full_block",
+            &[
+                (1, 1),
+                (2, WIDE),
+                (1, 1),
+                (2, WIDE),
+                (1, 1),
+                (2, 1),
+                (4, WIDE),
+                (4, WIDE),
+                (1, 1),
+            ],
+            None,
+        ),
+    ];
+
+    require_docker!();
+    let _one = ONE_SERVER.acquire().await.unwrap();
+    let server = server().await;
+    let (tcp, http) = (server.tcp(), server.http());
+    tcp.execute("CREATE DATABASE IF NOT EXISTS wire")
+        .await
+        .unwrap();
+
+    let mut failures = Vec::new();
+    for (case, rows, inserts) in batches {
+        for (name, client) in [("http", &http), ("tcp", &tcp)] {
+            let table = format!("grouped_{case}_{name}");
+            tcp.execute(&format!(
+                "CREATE OR REPLACE TABLE wire.{table} (n UInt32, a String DEFAULT 'd', \
+                 b String DEFAULT 'd', c String DEFAULT 'd') ENGINE = MergeTree ORDER BY n"
+            ))
+            .await
+            .unwrap();
+            let cache = DynamicSchemaCache::new(Duration::from_secs(300));
+            let mut insert = client.dynamic_insert("wire", &table, cache).await.unwrap();
+            for (n, (set, width)) in (0u32..).zip(rows) {
+                let mut row = Map::from_iter([("n".to_string(), Value::from(n))]);
+                for (bit, column) in ["a", "b", "c"].into_iter().enumerate() {
+                    if set >> bit & 1 == 1 {
+                        row.insert(column.to_string(), Value::from("x".repeat(*width)));
+                    }
+                }
+                insert.write_map(&row).await.unwrap();
+            }
+            let ended = insert.end().await;
+            if !matches!(ended, Ok(n) if n == rows.len() as u64) {
+                failures.push(format!("{case} over {name}: {ended:?}"));
+            }
+
+            let stored = tcp
+                .fetch_columns(&format!(
+                    "SELECT concat(if(a = 'd', 'd', toString(length(a))), ' ', \
+                     if(b = 'd', 'd', toString(length(b))), ' ', \
+                     if(c = 'd', 'd', toString(length(c)))) AS s FROM wire.{table} ORDER BY n"
+                ))
+                .await
+                .and_then(|c| c.get::<String>("s"));
+            let want: Vec<String> = rows
+                .iter()
+                .map(|(set, width)| {
+                    [0, 1, 2]
+                        .map(|bit| match set >> bit & 1 {
+                            1 => width.to_string(),
+                            _ => "d".to_string(),
+                        })
+                        .join(" ")
+                })
+                .collect();
+            if !stored.as_ref().is_ok_and(|stored| *stored == want) {
+                failures.push(format!(
+                    "{case} over {name}: stored {stored:?}, not {want:?}"
+                ));
+            }
+
+            tcp.execute("SYSTEM FLUSH LOGS").await.unwrap();
+            let count = tcp
+                .fetch_columns(&format!(
+                    "SELECT uniqExact(query_id) AS c FROM system.query_log \
+                     WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+                     AND has(tables, 'wire.{table}')"
+                ))
+                .await
+                .and_then(|c| c.get::<u64>("c"));
+            if inserts.is_some_and(|want| !matches!(count.as_deref(), Ok([n]) if *n == want)) {
+                failures.push(format!(
+                    "{case} over {name}: {count:?} INSERTs, not {inserts:?}"
+                ));
+            }
+        }
+    }
+    server.stop().await;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// The next query on the pool works after a server rejected an INSERT part-way,
 /// before the client ended its rows.
 #[tokio::test]
@@ -3169,20 +3293,33 @@ async fn a_rejected_insert_leaves_nothing_for_the_next_query_to_trip_on() {
         tcp.execute(ddl).await.unwrap();
     }
 
+    // Checks each block as it arrives, where the default is to gather a million
+    // rows first.
+    let eager = UnifiedClient::Tcp(
+        TcpClient::new(format!("{}:{}", server.host, server.native_port))
+            .with_setting("min_insert_block_size_rows", "1")
+            .with_setting("min_insert_block_size_bytes", "1"),
+    );
     let cache = DynamicSchemaCache::new(Duration::from_secs(300));
-    let mut insert = tcp.dynamic_insert("wire", "rejected", cache).await.unwrap();
-    let wide = json!({ "v": "x".repeat(2 << 20) });
-    insert
-        .write_map(wide.as_object().unwrap())
+    let mut insert = eager
+        .dynamic_insert("wire", "rejected", cache)
         .await
-        .expect("a block this wide goes out at once");
-    // Time for the rejection to arrive, so the end finds it waiting.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let rejected = insert.end().await;
+        .unwrap();
+    let wide = json!({ "v": "x".repeat(2 << 20) });
+    // A write reports the rejection, so the rows have no end yet.
+    let mut rejected = Ok(());
+    for _ in 0..600 {
+        rejected = insert.write_map(wide.as_object().unwrap()).await;
+        if rejected.is_err() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(insert);
 
     let mut answers = Vec::new();
     for _ in 0..4 {
-        let answer = tcp
+        let answer = eager
             .fetch_columns("SELECT count() AS c FROM wire.rejected")
             .await;
         answers.push(answer.and_then(|c| c.get::<u64>("c")));

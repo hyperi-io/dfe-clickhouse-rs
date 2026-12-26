@@ -83,7 +83,7 @@ const FIXABLE: &[i32] = &[
     734, // CANNOT_WRITE_AFTER_BUFFER_CANCELED
     // The OS, or the disk under the table. `file()` in a view opens a path a row
     // names, and an executable function a row crashes breaks its pipe, so the codes
-    // for opening, reading and writing a file are off the list.
+    // those two raise are off the list.
     23,  // CANNOT_READ_FROM_ISTREAM
     24,  // CANNOT_WRITE_TO_OSTREAM
     77,  // CANNOT_CLOSE_FILE
@@ -321,11 +321,11 @@ pub(crate) fn is_retriable_rejection(code: i32, text: &str) -> bool {
 }
 
 /// The server code heading a `Code: N` body, the form upstream gives every HTTP
-/// rejection, whether or not a `. DB::Exception: ...` message follows it.
+/// rejection. A `. DB::Exception: ...` message may follow it, or from an older
+/// server `, e.displayText() = DB::Exception: ...`.
 pub(crate) fn code_head(body: &str) -> Option<i32> {
     let rest = body.trim().strip_prefix("Code: ")?;
-    let code = rest.split_once('.').map_or(rest, |(code, _)| code);
-    code.trim().parse().ok()
+    rest.split(['.', ',']).next()?.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -340,13 +340,34 @@ mod tests {
         }
     }
 
+    /// A code lost from its list dead-letters good rows, or is no longer
+    /// replayed, so the replayed ones are held to a second copy.
+    #[cfg(feature = "tcp")]
+    #[test]
+    fn the_lists_hold_every_code_they_should() {
+        #[rustfmt::skip]
+        let replayed = [
+            95, 96, 159, 173, 198, 201, 202, 203, 209, 210, 225, 236, 241, 242, 244, 252, 254, 279,
+            285, 286, 289, 319, 364, 369, 384, 416, 439, 473, 529, 574, 659, 700, 733, 738, 745,
+            749, 762, 904, 999,
+        ];
+        assert_eq!(TRANSIENT, replayed);
+        assert!(replayed.into_iter().all(is_retriable));
+        assert_eq!(FIXABLE.len(), 214);
+        for code in [
+            60, 81, 192, 193, 194, 195, 218, 243, 394, 497, 499, 516, 735,
+        ] {
+            assert!(is_retriable(code) && !is_transient(code), "{code}");
+        }
+    }
+
     /// The codes a value in a row can raise, beside ones that look like the
     /// server's: a function's own limit, a file a row names, a bug one row trips.
     #[test]
     fn a_code_a_row_can_raise_is_not_retriable() {
         for code in [
-            6, 26, 27, 38, 41, 49, 53, 70, 72, 74, 75, 76, 117, 153, 160, 246, 290, 321, 349, 395,
-            407, 469, 632, 691, 1000, 1001, 1002, 12_345, -1, 0,
+            6, 10, 26, 27, 38, 41, 49, 53, 70, 72, 74, 75, 76, 117, 153, 160, 246, 290, 321, 349,
+            395, 407, 469, 632, 691, 1000, 1001, 1002, 12_345, -1, 0,
         ] {
             assert!(!is_retriable(code), "{code}");
         }
@@ -372,7 +393,7 @@ mod tests {
             (" Code: 202 ", Some(202)),
             ("Code: -1", Some(-1)),
             ("Code: 252something", None),
-            ("Code: 159, x", None),
+            ("Code: 159, e.displayText() = DB::Exception: x", Some(159)),
             ("Code: ", None),
             ("code: 241", None),
             ("502 Bad Gateway", None),

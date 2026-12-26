@@ -86,11 +86,8 @@ impl RetryPolicy {
 /// protocol-state message) returns `false` so it surfaces immediately
 /// rather than being masked under a retry loop.
 pub fn is_retriable_transport(e: &Error) -> bool {
-    if let Some(code) = e.server_code() {
-        return codes::is_transient(code);
-    }
     if e.is_retriable() {
-        return true;
+        return e.server_code().is_none_or(codes::is_transient);
     }
     match e {
         // ECONNREFUSED / reset / abort / connect-timeout reach us as
@@ -243,13 +240,25 @@ mod tests {
         assert!(is_retriable_transport(&Error::Connect(
             "tcp: cannot resolve \"bad:9000\"".to_string()
         )));
-        // A retriable server code rides through is_retriable().
-        assert!(is_retriable_transport(&Error::ServerException {
-            code: 209, // SOCKET_TIMEOUT
-            name: None,
-            message: String::new(),
-            stack_trace: None,
-        }));
+        // A code that clears on its own, unless its message says it won't.
+        for (code, message, retriable) in [
+            (209, "Timeout exceeded while reading from socket", true),
+            (252, "Too many parts (300) in all partitions in total", true),
+            (
+                252,
+                "Too many partitions for single INSERT block (more than 100)",
+                false,
+            ),
+            (516, "loader: Authentication failed", false),
+        ] {
+            let rejected = Error::ServerException {
+                code,
+                name: None,
+                message: message.to_string(),
+                stack_trace: None,
+            };
+            assert_eq!(is_retriable_transport(&rejected), retriable, "{message}");
+        }
         // Resolver "no addresses" is transient (DNS blip / next endpoint).
         assert!(is_retriable_transport(&Error::Connect(
             "tcp: \"bad:9000\" resolved to no addresses".to_string()

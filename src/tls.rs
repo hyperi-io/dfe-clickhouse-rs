@@ -130,6 +130,10 @@ impl SharedTls {
         &self,
         bound: Option<Duration>,
     ) -> Result<Arc<rustls::ClientConfig>> {
+        // Nothing to read, so no bound can stand in for the answer.
+        if matches!(&self.source, TlsConfigSource::Trust(trust) if trust.names_no_source()) {
+            return build_client_config(&self.source);
+        }
         let load = self.resolved.get_or_try_init(|| self.load());
         let resolved = match bound {
             Some(bound) => tokio::time::timeout(bound, load).await.unwrap_or_else(|_| {
@@ -140,10 +144,6 @@ impl SharedTls {
             None => load.await,
         };
         resolved.cloned()
-    }
-
-    fn never_loads(&self) -> bool {
-        matches!(&self.source, TlsConfigSource::Trust(trust) if trust.names_no_source())
     }
 
     async fn load(&self) -> Result<Arc<rustls::ClientConfig>> {
@@ -170,7 +170,7 @@ impl SharedTls {
         let outcome = load.await;
         *loading = None;
         match outcome {
-            Ok(Err(Error::Custom(why))) if !self.never_loads() => Err(Error::Connect(why)),
+            Ok(Err(Error::Custom(why))) => Err(Error::Connect(why)),
             Ok(outcome) => outcome,
             Err(e) => Err(Error::Connect(format!("tls: loading the trust store: {e}"))),
         }
@@ -293,8 +293,8 @@ mod tests {
 
     /// A trust with nothing to load is the caller's mistake, so no retry loop
     /// backs off on it. A file that is missing now may be there later.
-    #[tokio::test]
-    async fn a_trust_that_names_no_source_is_not_retriable() {
+    #[test]
+    fn a_trust_that_names_no_source_is_not_retriable() {
         let nothing = |exclusive| TlsTrust {
             native_roots: exclusive,
             webpki_roots: exclusive,
@@ -305,15 +305,27 @@ mod tests {
             extra_roots: vec!["/no/such/ca.pem".into()],
             ..nothing(true)
         };
-        for (trust, retriable) in [
-            (nothing(true), false),
-            (nothing(false), false),
-            (missing, true),
-        ] {
+        // Its one blocking thread is busy until `held` is dropped, so a read on it
+        // outlasts the bound.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let (held, busy) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || busy.recv());
+        let load = |trust: &TlsTrust, bound| {
             let shared = SharedTls::new(TlsConfigSource::Trust(trust.clone()));
-            let err = shared.config(None).await.expect_err("nothing loads");
-            assert_eq!(err.is_retriable(), retriable, "{trust:?}: {err:?}");
+            let loaded = runtime.block_on(shared.config(bound));
+            loaded.expect_err("nothing loads").is_retriable()
+        };
+        let bound = Some(Duration::from_millis(1));
+        for trust in [nothing(true), nothing(false)] {
+            assert!(!load(&trust, bound), "{trust:?}");
         }
+        assert!(load(&missing, bound), "past the bound");
+        drop(held);
+        assert!(load(&missing, None), "missing");
     }
 
     #[test]

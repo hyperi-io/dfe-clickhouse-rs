@@ -6,6 +6,7 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::task::Poll;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinError, JoinHandle};
@@ -257,9 +258,15 @@ async fn run<W: CommandWorker>(
     // Refused, not run: an INSERT the shutdown cut off could commit behind a
     // caller that sends it again.
     rx.close();
-    while let Ok((cmd, _)) = rx.try_recv() {
-        W::refuse(cmd);
-    }
+    // Polled, because `try_recv` parks the thread behind a send that is half
+    // done, and unconstrained, because a task's budget ends a poll early.
+    let queued = std::future::poll_fn(|cx| {
+        while let Poll::Ready(Some((cmd, _))) = rx.poll_recv(cx) {
+            W::refuse(cmd);
+        }
+        Poll::Ready(())
+    });
+    tokio::task::unconstrained(queued).await;
     // On a task of its own, because a sender that took a slot before the close
     // may fill it late, or never be polled again. Without one it ends at once.
     tokio::spawn(async move {
