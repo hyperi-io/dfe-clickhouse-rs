@@ -142,6 +142,75 @@ pub fn encode_columns(
     Ok(out)
 }
 
+/// The most bytes [`encode_columns`] can make of rows in a set of columns, so a
+/// caller can keep a block under a cap without encoding it to find out.
+#[cfg(feature = "dynamic")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NativeBound {
+    /// Native bytes for each RowBinary byte.
+    growth: usize,
+    /// Bytes a block has whatever its rows: column headers and dictionaries.
+    fixed: usize,
+}
+
+#[cfg(feature = "dynamic")]
+impl NativeBound {
+    pub(crate) fn of(columns: &[ColumnSchema]) -> Self {
+        let mut bound = Self {
+            growth: 1,
+            fixed: 0,
+        };
+        for column in columns {
+            bound.growth = bound.growth.max(growth(&column.col_type, &mut bound.fixed));
+            // Two varuint lengths and the custom-serialization flag.
+            bound.fixed += column.name.len() + column.type_name.len() + 21;
+        }
+        bound
+    }
+
+    /// For a block of rows that are `row_binary` bytes together.
+    pub(crate) fn bytes(self, row_binary: usize) -> usize {
+        row_binary
+            .saturating_mul(self.growth)
+            .saturating_add(self.fixed)
+    }
+}
+
+/// The most native bytes one RowBinary byte of `col_type` can become, adding to
+/// `fixed` what its dictionaries take whatever the rows.
+#[cfg(feature = "dynamic")]
+fn growth(col_type: &ColumnType, fixed: &mut usize) -> usize {
+    let default_len = |t: &ColumnType| {
+        let mut default = Vec::new();
+        rb_write_default(&mut default, t);
+        default.len()
+    };
+    match col_type {
+        // A NULL is one byte, and its flag and a whole default here.
+        ColumnType::Nullable(inner) => 1 + growth(inner, fixed) * default_len(inner).max(1),
+        // A dictionary entry and an index of at most four bytes for each value,
+        // after four words and the entry NULL takes.
+        ColumnType::LowCardinality(inner) => {
+            let entry = match inner.as_ref() {
+                ColumnType::Nullable(entry) => entry,
+                entry => entry,
+            };
+            *fixed += 32 + default_len(entry);
+            growth(entry, fixed) + 4
+        }
+        // A one-byte count becomes an eight-byte offset.
+        ColumnType::Array(inner) => growth(inner, fixed).max(8),
+        ColumnType::Map(key, value) => growth(key, fixed).max(growth(value, fixed)).max(8),
+        ColumnType::Tuple(fields) => fields
+            .iter()
+            .map(|field| growth(field, fixed))
+            .max()
+            .unwrap_or(1),
+        ColumnType::SimpleAggregateFunction(inner) => growth(inner, fixed),
+        _ => 1,
+    }
+}
+
 /// Write the serialisation prefixes for `col_type`'s whole tree, in the order
 /// the server expects them.
 ///

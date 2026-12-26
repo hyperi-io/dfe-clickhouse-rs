@@ -11,8 +11,13 @@
 
 //! Quoting for the names and values a caller puts in SQL text.
 //!
-//! Upstream's escaper does the work, so a name is quoted the same way here and
-//! in `clickhouse::Client`.
+//! A name or a value is quoted the way `clickhouse::Client` quotes one it binds.
+//!
+//! The output is for SQL sent as it stands, through `UnifiedClient::execute`,
+//! `TcpClient::query` or [`clickhouse::Client::query_raw`].
+//! [`clickhouse::Client::query`] reads its text as a template, quotes included:
+//! it turns `??` into `?`, which names another table, and takes a lone `?` as an
+//! argument to bind.
 
 /// `name` as a backquoted identifier.
 ///
@@ -24,11 +29,7 @@
 /// ```
 #[must_use]
 pub fn identifier(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
-    // `_priv` is the only public route to upstream's escaper, and writing to a
-    // `String` never fails.
-    let _ = clickhouse::_priv::sql_escape_identifier(name, &mut out);
-    out
+    quoted(name, '`')
 }
 
 /// `value` as a single-quoted string literal.
@@ -37,28 +38,54 @@ pub fn identifier(name: &str) -> String {
 /// (`{name:String}`), such as a `COMMENT` or a DDL setting.
 #[must_use]
 pub fn string(value: &str) -> String {
-    // Upstream escapes both kinds of literal the same way, and exports one.
-    let quoted = identifier(value);
-    format!("'{}'", &quoted[1..quoted.len() - 1])
+    quoted(value, '\'')
+}
+
+/// `text` between two `quote`s, with a backslash before each character that
+/// would end the literal, start an escape or, raw, end a tab-separated field.
+fn quoted(text: &str, quote: char) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push(quote);
+    for c in text.chars() {
+        if matches!(c, '\\' | '\'' | '`' | '\t' | '\n') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push(quote);
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::{identifier, string};
 
+    /// Quoted like the upstream client quotes a bound argument, whose text
+    /// `sql_display` shows.
     #[test]
-    fn both_quotings_escape_every_character_that_ends_or_escapes_a_literal() {
+    fn both_quotings_match_the_upstream_client() {
+        use clickhouse::{Client, sql::Identifier};
+
         for (text, body) in [
             ("", ""),
             ("plain", "plain"),
             ("we`ird", r"we\`ird"),
             ("it's", r"it\'s"),
             (r"a\", r"a\\"),
+            (r"\'`", r"\\\'\`"),
             ("a\tb\nc", "a\\\tb\\\nc"),
+            ("a\rb\0c", "a\rb\0c"),
             ("caf\u{e9}", "caf\u{e9}"),
         ] {
             assert_eq!(identifier(text), format!("`{body}`"), "{text:?}");
             assert_eq!(string(text), format!("'{body}'"), "{text:?}");
+            let upstream = Client::default()
+                .query("? ?")
+                .bind(Identifier(text))
+                .bind(text)
+                .sql_display()
+                .to_string();
+            assert_eq!(format!("{} {}", identifier(text), string(text)), upstream);
         }
     }
 }

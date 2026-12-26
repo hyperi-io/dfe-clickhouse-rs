@@ -12,6 +12,12 @@ hand. Release notes also appear on the GitHub Releases page, one per tag.
 * **http:** read Array and Map columns whole over HTTP ([2218d4c](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/2218d4c040d8585d14003da0094935cea471200e))
 * **tls:** load the trust store off the async runtime ([b456ba5](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/b456ba525019a79be2969b5ad665a17e94bd1031)), closes [#41](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/41)
 
+### API changes
+
+* **dynamic:** `DynamicError::EncodingError` and `DynamicError::SchemaMismatch` have a `code` field. Add `code: None` where you build one, and `..` to a pattern that names every field
+* **tcp:** `tcp::pool::build_pool` takes a `tls::TlsConfigSource` in place of `TcpTls`. Write `TlsConfigSource::default()` for `TcpTls::NotConfigured` and `TlsConfigSource::Explicit(config)` for `TcpTls::Resolved(config)`
+* **tcp:** `TcpConnectionManager::kind` is a `ConnectKindConfig`. Match `ConnectKindConfig::Plain` and `ConnectKindConfig::Tls { server_name }` there. Drop any arm for `TcpTls::ConfiguredButFailed` or `ConnectKind::TlsFailClosed`, because a trust that can't be read fails the connection with `Error::Connect`
+
 ## [0.1.12](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.11...v0.1.12) (2026-12-20)
 
 ### Bug Fixes

@@ -11,6 +11,8 @@
 use serde::{de, ser};
 use std::{error::Error as StdError, fmt, io, result, str::Utf8Error};
 
+use crate::codes;
+
 /// A result with a specified [`Error`] type.
 pub type Result<T, E = Error> = result::Result<T, E>;
 
@@ -76,8 +78,8 @@ pub enum Error {
     #[error("transient transport failure: {0}")]
     Transient(String),
     /// A connection could not be opened: an unresolvable host, a host
-    /// that resolved to no addresses, an empty endpoint list. Typed for
-    /// the same reason as [`Error::Transient`].
+    /// that resolved to no addresses, an empty endpoint list, a TLS trust that
+    /// could not be read. Typed for the same reason as [`Error::Transient`].
     #[error("connect failed: {0}")]
     Connect(String),
     #[error("timeout expired")]
@@ -149,11 +151,14 @@ impl From<Error> for io::Error {
 
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
-        // Unwraps an `Error` this crate boxed on the way out, so a round trip
-        // through `io::Error` keeps the variant.
+        // Unwraps an `Error` this crate or upstream boxed on the way out, so a
+        // round trip through `io::Error` keeps the variant.
         match error.downcast::<Self>() {
             Ok(inner) => inner,
-            Err(other) => Self::Other(other.into()),
+            Err(other) => match other.downcast::<clickhouse::error::Error>() {
+                Ok(upstream) => upstream.into(),
+                Err(foreign) => Self::Other(foreign.into()),
+            },
         }
     }
 }
@@ -162,14 +167,20 @@ impl Error {
     /// Conservative retriability classification.
     ///
     /// Returns `true` for errors that *might* succeed on retry --
-    /// transport-level (`Network`, `TimedOut`, `Transient`, `Connect`),
-    /// a known set of transient server-side codes, whether the code arrived
-    /// typed over TCP or as the `Code: N` head of an HTTP [`Error::BadResponse`],
-    /// and the dynamic-insert failures that clear once the schema is re-read.
+    /// transport-level (`Network`, `TimedOut`, `Transient`, `Connect`), a
+    /// server code in the [`is_retriable_code`][Self::is_retriable_code] table,
+    /// whether it arrived typed over TCP or as the `Code: N` head of an HTTP
+    /// [`Error::BadResponse`], and the dynamic-insert failures that clear once
+    /// the schema is re-read. One INSERT over the partition limit is not, though
+    /// its code (252) is in the table: it fails until its rows are split.
+    ///
+    /// A retry can repeat a write that landed. A timeout or a broken connection
+    /// loses the server's answer, and the codes 319 and 416 say the server
+    /// doesn't know either. Where a second copy matters, insert with
+    /// `insert_deduplication_token` into a table that deduplicates.
     ///
     /// Returns `false` for everything else, including unknown server codes:
     /// a caller wanting a more aggressive retry should match on the variant.
-    /// The code table is [`is_retriable_code`][Self::is_retriable_code].
     #[must_use]
     pub fn is_retriable(&self) -> bool {
         match self {
@@ -177,8 +188,12 @@ impl Error {
             // condition a fresh attempt may not hit, so they classify
             // here rather than on their message text.
             Self::Network(_) | Self::TimedOut | Self::Transient(_) | Self::Connect(_) => true,
-            Self::ServerException { code, .. } => Self::is_retriable_code(*code),
-            Self::BadResponse(body) => bad_response_code(body).is_some_and(Self::is_retriable_code),
+            Self::ServerException { code, message, .. } => {
+                codes::is_retriable_rejection(*code, message)
+            }
+            Self::BadResponse(body) => {
+                codes::code_head(body).is_some_and(|code| codes::is_retriable_rejection(code, body))
+            }
             // A stale, missing or unreadable schema is fixed by re-reading it;
             // an unsupported type or a bad value is not.
             #[cfg(feature = "dynamic")]
@@ -194,123 +209,30 @@ impl Error {
     pub fn server_code(&self) -> Option<i32> {
         match self {
             Self::ServerException { code, .. } => Some(*code),
-            Self::BadResponse(body) => bad_response_code(body),
+            Self::BadResponse(body) => codes::code_head(body),
             #[cfg(feature = "dynamic")]
             Self::Dynamic(e) => e.server_code(),
             _ => None,
         }
     }
 
-    /// ClickHouse error codes considered transient for retry. See
-    /// `src/Common/ErrorCodes.cpp` upstream for the canonical list.
-    /// Conservative -- false negatives are expected, false positives
-    /// should be rare. Each entry names its upstream macro.
+    /// Whether a command the server rejected with `code` may work later,
+    /// unchanged.
     ///
-    /// Three kinds are left out for a caller to add. A cancelled query (394,
-    /// 735) was stopped on purpose. A full or failing disk, an OS fault, a lost
-    /// replica set and a failed replicated DDL (204, 243, 415, 425, 571) need
-    /// someone to act. `S3_ERROR`, `AZURE_BLOB_STORAGE_ERROR` and
-    /// `POCO_EXCEPTION` (499, 500, 1000) also cover permanent failures such as
-    /// a rejected credential.
+    /// A code is retriable only where no value in a row can raise it, through
+    /// an INSERT or a view, and a code this crate doesn't know is not. A caller
+    /// that dead-letters the rest keeps the rows, where one that retried them
+    /// could hold its table for ever. A server short of time, memory or disk is
+    /// the exception (159, 173, 241, 243 and 74 to 76): one row can cause those
+    /// too, so cap the attempts.
+    ///
+    /// Some clear on their own (a timeout, a memory limit, too many parts). The
+    /// rest wait for someone: a full disk, a missing grant, a rejected login, a
+    /// table that is gone. So back off between attempts, and alert.
     #[must_use]
     pub fn is_retriable_code(code: i32) -> bool {
-        matches!(
-            code,
-            // CANNOT_READ_FROM_SOCKET, CANNOT_WRITE_TO_SOCKET
-            95 | 96 |
-            // TIMEOUT_EXCEEDED
-            159 |
-            // TOO_SLOW (merge queue lag; usually transient)
-            160 |
-            // CANNOT_ALLOCATE_MEMORY
-            173 |
-            // DNS_ERROR
-            198 |
-            // QUOTA_EXCEEDED (the quota interval resets)
-            201 |
-            // TOO_MANY_SIMULTANEOUS_QUERIES
-            202 |
-            // NO_FREE_CONNECTION
-            203 |
-            // SOCKET_TIMEOUT
-            209 |
-            // NETWORK_ERROR
-            210 |
-            // NO_ZOOKEEPER (the Keeper session is being re-opened)
-            225 |
-            // ABORTED (operator KILL or shutdown -- replayable on
-            // another node)
-            236 |
-            // MEMORY_LIMIT_EXCEEDED (often transient under brief
-            // memory pressure)
-            241 |
-            // TABLE_IS_READ_ONLY (a replica without its Keeper session)
-            242 |
-            // UNEXPECTED_ZOOKEEPER_ERROR
-            244 |
-            // TOO_MANY_PARTS (transient under heavy ingest)
-            252 |
-            // NO_ACTIVE_REPLICAS
-            254 |
-            // ALL_CONNECTION_TRIES_FAILED
-            279 |
-            // TOO_FEW_LIVE_REPLICAS, UNSATISFIED_QUORUM_FOR_PREVIOUS_WRITE,
-            // REPLICA_IS_NOT_IN_QUORUM (a quorum short of a replica)
-            285 | 286 | 289 |
-            // LIMIT_EXCEEDED (transient quota)
-            290 |
-            // UNKNOWN_STATUS_OF_INSERT (the "did my INSERT land?"
-            // ambiguity code -- documented mitigation is retry with
-            // an insert_deduplication_token, which the
-            // batch_isolation token variant ships)
-            319 |
-            // RECEIVED_ERROR_TOO_MANY_REQUESTS (server proxied a 429
-            // from a downstream resource -- S3, Kafka, HTTP storage)
-            364 |
-            // ALL_REPLICAS_ARE_STALE
-            369 |
-            // PART_IS_TEMPORARILY_LOCKED (mutate/merge contention)
-            384 |
-            // REPLICA_STATUS_CHANGED (the replica lost its Keeper session
-            // mid-insert)
-            416 |
-            // CANNOT_SCHEDULE_TASK (task scheduler full)
-            439 |
-            // DEADLOCK_AVOIDED (server-side avoidance; succeeds on retry)
-            473 |
-            // NOT_A_LEADER
-            529 |
-            // DISTRIBUTED_TOO_MANY_PENDING_BYTES
-            574 |
-            // UNKNOWN_STATUS_OF_TRANSACTION (transaction analogue of
-            // UNKNOWN_STATUS_OF_INSERT -- same "did it land?" ambiguity)
-            659 |
-            // USER_SESSION_LIMIT_EXCEEDED
-            700 |
-            // TABLE_IS_BEING_RESTARTED
-            733 |
-            // PART_IS_LOCKED
-            738 |
-            // SERVER_OVERLOADED
-            745 |
-            // TCP_CONNECTION_LIMIT_REACHED, HTTP_CONNECTION_LIMIT_REACHED
-            749 | 762 |
-            // TOO_MANY_UNAVAILABLE_SHARDS (transient cluster condition)
-            904 |
-            // KEEPER_EXCEPTION (replicated-metadata hiccup)
-            999
-        )
+        codes::is_retriable(code)
     }
-}
-
-/// The server code heading a `Code: N` body, the form upstream gives every HTTP
-/// rejection, whether or not a `. DB::Exception: ...` message follows it.
-fn bad_response_code(body: &str) -> Option<i32> {
-    let rest = body.trim_start().strip_prefix("Code: ")?;
-    let end = rest
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(rest.len());
-    rest[..end].parse().ok()
 }
 
 #[cfg(test)]
@@ -331,6 +253,13 @@ mod tests {
         // io::Error -> Error
         let orig = Error::from(io);
         assert!(matches!(orig, Error::NotEnoughData));
+
+        // Upstream boxes its own error the same way in a response body.
+        let upstream = clickhouse::error::Error::BadResponse("Code: 202".into());
+        let unboxed = Error::from(io::Error::from(upstream));
+        assert!(matches!(unboxed, Error::BadResponse(_)), "{unboxed:?}");
+        assert_eq!(unboxed.server_code(), Some(202));
+        assert!(unboxed.is_retriable());
     }
 
     #[test]
@@ -343,7 +272,7 @@ mod tests {
     /// The same code classifies the same way however it arrived: typed over
     /// TCP, as a full HTTP exception body, or as upstream's bare `Code: N`.
     #[test]
-    fn is_retriable_classifies_known_transient_codes() {
+    fn is_retriable_classifies_a_code_however_it_arrived() {
         let forms = |code: i32| {
             [
                 Error::ServerException {
@@ -359,31 +288,33 @@ mod tests {
             ]
         };
 
-        // The whole retriable table.
-        for &code in &[
-            95i32, 96, 159, 160, 173, 198, 201, 202, 203, 209, 210, 225, 236, 241, 242, 244, 252,
-            254, 279, 285, 286, 289, 290, 319, 364, 369, 384, 416, 439, 473, 529, 574, 659, 700,
-            733, 738, 745, 749, 762, 904, 999,
+        for (code, retriable) in [
+            (159, true),
+            (252, true),
+            // Someone has to act first.
+            (60, true),
+            (243, true),
+            (516, true),
+            // A row can raise it.
+            (117, false),
+            (160, false),
+            (469, false),
+            (12_345, false),
         ] {
             for e in forms(code) {
-                assert!(e.is_retriable(), "{e:?} should be retriable");
-                assert_eq!(e.server_code(), Some(code), "{e:?}");
-            }
-        }
-
-        // Auth, schema and parse rejections, then the codes the table's docs
-        // name as left out.
-        for &code in &[
-            36i32, 60, 117, 192, 195, 469, 204, 243, 394, 415, 425, 499, 500, 571, 735, 1000,
-        ] {
-            for e in forms(code) {
-                assert!(!e.is_retriable(), "{e:?} should NOT be retriable");
+                assert_eq!(e.is_retriable(), retriable, "{e:?}");
                 assert_eq!(e.server_code(), Some(code), "{e:?}");
             }
         }
 
         // A body that carries no code, or only looks like one, stays terminal.
-        for body in ["", "502 Bad Gateway", "Code: x", "Code: -1", "code: 241"] {
+        for body in [
+            "",
+            "502 Bad Gateway",
+            "Code: x",
+            "Code: 252something",
+            "code: 241",
+        ] {
             let e = Error::BadResponse(body.into());
             assert!(!e.is_retriable(), "{body:?}");
             assert_eq!(e.server_code(), None, "{body:?}");
@@ -450,18 +381,6 @@ mod tests {
         // A foreign `io::Error` lands in `Other`, which stays terminal.
         let foreign: Error = io::Error::new(io::ErrorKind::ConnectionReset, "reset").into();
         assert!(!foreign.is_retriable());
-    }
-
-    #[test]
-    fn is_retriable_code_defaults_unknown_to_not_retriable() {
-        // A ClickHouse release can ship codes this table has never seen; until
-        // it is extended, a caller sees them as terminal rather than looping.
-        for &code in &[0i32, 1, 12345, 99999, i32::MAX] {
-            assert!(
-                !Error::is_retriable_code(code),
-                "unknown code {code} should default to NOT retriable"
-            );
-        }
     }
 
     /// The consumer branches on this to decide between re-reading the schema

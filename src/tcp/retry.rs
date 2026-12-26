@@ -4,13 +4,12 @@
 //!   bounds), surfaced as `TcpClient::with_retry`.
 //! - [`run_with_retry`] -- the acquire+dispatch loop the
 //!   [`crate::tcp::client_ext`] helpers wrap around repeatable operations
-//!   (SELECT open, opt-in `ExecuteQuery`). **An in-flight INSERT is NEVER
+//!   (opening a stream, opt-in `ExecuteQuery`). **An in-flight INSERT is NEVER
 //!   routed through here.**
 //!
-//! The retried region is `pool.get()` + the operation's *issue* only
-//! (for a SELECT, opening the cursor): no row is consumed inside it, so a
-//! transient connect/issue failure -- including a silently-dead pooled
-//! connection -- replays safely; a mid-stream failure surfaces unchanged.
+//! A streamed statement may write, so only its unsent failures are replayed:
+//! `pool.get()`, and a pooled connection found closed. Anything later surfaces
+//! unchanged.
 //! Endpoint failover lives in [`crate::tcp::pool`] (`create`
 //! round-robins); this adds backoff passes on top.
 //!
@@ -25,6 +24,7 @@ use std::time::Duration;
 use backon::{ExponentialBuilder, Retryable};
 use deadpool::managed::{Object, PoolError};
 
+use crate::codes;
 use crate::error::{Error, Result};
 use crate::tcp::pool::{NativePool, TcpConnectionManager};
 
@@ -73,10 +73,12 @@ impl RetryPolicy {
     }
 }
 
-/// True when `e` is worth replaying on a fresh connection: either the
-/// crate's conservative [`Error::is_retriable`] says so (Network /
-/// TimedOut / `Transient` / `Connect` / known-transient server codes) or
-/// it is a boxed `io::Error` of a transient connect kind.
+/// True when `e` is worth replaying on a fresh connection: a connection
+/// failure [`Error::is_retriable`] names (Network / TimedOut / `Transient` /
+/// `Connect`), a server code that clears on its own, or a boxed `io::Error` of a
+/// transient connect kind. A code that waits for someone to act (a rejected
+/// login, a cancelled query) is not, though [`Error::is_retriable`] says so: a
+/// replay seconds later meets it again.
 ///
 /// Deliberately conservative: anything we cannot positively classify as
 /// a transient transport/connect failure (a server Exception with a
@@ -85,7 +87,7 @@ impl RetryPolicy {
 /// rather than being masked under a retry loop.
 pub fn is_retriable_transport(e: &Error) -> bool {
     if e.is_retriable() {
-        return true;
+        return e.server_code().is_none_or(codes::is_transient);
     }
     match e {
         // ECONNREFUSED / reset / abort / connect-timeout reach us as
@@ -216,7 +218,7 @@ mod tests {
     }
 
     fn server_error() -> Error {
-        // Non-transient server code (UNKNOWN_TABLE = 60): NOT retriable.
+        // UNKNOWN_TABLE = 60: retriable once someone acts, never on a replay.
         Error::ServerException {
             code: 60,
             name: None,
@@ -238,13 +240,25 @@ mod tests {
         assert!(is_retriable_transport(&Error::Connect(
             "tcp: cannot resolve \"bad:9000\"".to_string()
         )));
-        // A retriable server code rides through is_retriable().
-        assert!(is_retriable_transport(&Error::ServerException {
-            code: 209, // SOCKET_TIMEOUT
-            name: None,
-            message: String::new(),
-            stack_trace: None,
-        }));
+        // A code that clears on its own, unless its message says it won't.
+        for (code, message, retriable) in [
+            (209, "Timeout exceeded while reading from socket", true),
+            (252, "Too many parts (300) in all partitions in total", true),
+            (
+                252,
+                "Too many partitions for single INSERT block (more than 100)",
+                false,
+            ),
+            (516, "loader: Authentication failed", false),
+        ] {
+            let rejected = Error::ServerException {
+                code,
+                name: None,
+                message: message.to_string(),
+                stack_trace: None,
+            };
+            assert_eq!(is_retriable_transport(&rejected), retriable, "{message}");
+        }
         // Resolver "no addresses" is transient (DNS blip / next endpoint).
         assert!(is_retriable_transport(&Error::Connect(
             "tcp: \"bad:9000\" resolved to no addresses".to_string()

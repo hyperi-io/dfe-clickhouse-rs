@@ -4,28 +4,11 @@ all-features = true
 
 [advisories]
 yanked = "warn"
-# cargo-audit reports unsound advisories on every crate, so deny matches it and
-# each ignore below is one both tools see.
+# cargo-audit reports unsound advisories on every crate, so deny matches it.
 unsound = "all"
-# hyperi-ci passes this list to cargo-audit and osv-scanner as well. The zstd
-# entries arrive through the opt-in `zstd` feature alone, and go once a
-# clickhouse release takes zstd 0.14.
+# hyperi-ci passes this list to cargo-audit and osv-scanner as well.
 ignore = [
-    { id = "RUSTSEC-2026-0391", reason = "raw::{Encoder,Decoder}::with_context only, and clickhouse never reuses a context" },
-    { id = "RUSTSEC-2026-0395", reason = "CCtx::set_parameter with StableInBuffer. clickhouse builds no CCtx" },
-    { id = "RUSTSEC-2026-0396", reason = "zstd_safe::seekable only, and the seekable feature is off" },
-    { id = "RUSTSEC-2026-0397", reason = "OutBuffer::around_pos only. raw::Decoder uses OutBuffer::around" },
-    { id = "RUSTSEC-2026-0398", reason = "zstd_safe::seekable only, and the seekable feature is off" },
-    { id = "RUSTSEC-2026-0399", reason = "init_using_cdict / init_using_ddict only. clickhouse loads no dictionary" },
-    { id = "RUSTSEC-2026-0400", reason = "one-shot DCtx::decompress* on a context with an open stream. clickhouse only streams" },
-    { id = "RUSTSEC-2026-0401", reason = "train_from_buffer only, and the zdict_builder feature is off" },
-    { id = "RUSTSEC-2026-0402", reason = "CCtx::try_clone only. clickhouse builds no CCtx" },
-    { id = "RUSTSEC-2026-0403", reason = "legacy frames only, and the legacy feature is off, so legacy frames are rejected" },
-    { id = "RUSTSEC-2026-0404", reason = "DCtx::try_clone only, never called" },
-    { id = "RUSTSEC-2026-0405", reason = "seekable::SeekableCStream only, and the seekable feature is off" },
-    { id = "RUSTSEC-2026-0406", reason = "CCtx methods only. clickhouse builds no CCtx" },
-    { id = "RUSTSEC-2026-0440", reason = "astral-tokio-tar is unmaintained, not vulnerable. It arrives only through the testcontainers dev-dependency the wire tests use, and no release binary links it. testcontainers 0.28.0 still depends on it. Drop when testcontainers moves off it." },
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no release has a fix. It sits in the generated lock as an optional dependency that no feature this crate enables turns on: `cargo tree -i chrono --all-features` on the host target prints nothing. Drop when the lock stops listing it." },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, not vulnerable, and no release has a fix. It sits in `Cargo.lock` as an optional dependency that no feature this crate enables turns on: `cargo tree -i chrono --all-features` on the host target prints nothing. Drop when the lock stops listing it." },
 ]
 
 [licenses]

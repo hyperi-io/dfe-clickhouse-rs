@@ -75,7 +75,10 @@ fn the_crate_constructs_its_own_entry_points() {
         ))
         .expect("a well-formed exception body parses");
         assert_eq!(parsed.code, 60);
-        assert!(!parsed.is_retriable(), "UNKNOWN_TABLE is terminal");
+        assert!(
+            parsed.is_retriable(),
+            "UNKNOWN_TABLE says nothing about a row"
+        );
     }
 }
 

@@ -8,7 +8,7 @@
 
 //! Insert rows whose shape is only known at run time.
 //!
-//! A [`DynamicSchema`] read from `system.columns` drives a per-column RowBinary
+//! A [`DynamicSchema`] read from the server drives a per-column RowBinary
 //! encoder over `serde_json::Map<String, Value>` rows, so a caller with no
 //! compile-time row struct still puts binary on the wire instead of JSONEachRow.
 //!

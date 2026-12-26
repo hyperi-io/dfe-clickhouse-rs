@@ -10,11 +10,14 @@
 //! module only routes pooled handles into it.
 
 use std::sync::Arc;
+use std::time::Duration;
+
+use deadpool::managed::Object;
 
 use crate::error::{Error, Result};
 use crate::tcp::connection_actor::ConnectionHandle;
 use crate::tcp::cursor::TcpRawCursor;
-use crate::tcp::pool::NativePool;
+use crate::tcp::pool::{NativePool, TcpConnectionManager};
 use crate::tcp::retry::{RetryPolicy, map_pool_error, run_with_retry};
 
 /// Default rows per Native block on the TCP insert path. Matches
@@ -73,7 +76,7 @@ pub async fn execute_query_via_pool(
     .await
 }
 
-/// Acquire a connection and open a streaming SELECT.
+/// Acquire a connection and stream a statement's rows.
 ///
 /// Returns a [`TcpRawCursor`] that yields decoded blocks until the
 /// server emits `EndOfStream`. The cursor holds the pool's
@@ -86,18 +89,16 @@ pub async fn execute_query_via_pool(
 ///
 /// # Retry safety
 ///
-/// The retried region is the query *issue* only -- `pool.get()` plus
-/// opening the cursor. No row is consumed inside it, so a transient
-/// connect/issue failure (including a silently-dead pooled connection)
-/// is replayed safely per `retry`. Once the cursor is returned, its
-/// later `next_block()` failures happen AFTER the retried region and
-/// surface to the caller WITHOUT auto-retry. A SELECT is always
-/// retry-eligible (subject to the policy); the caller passes the
-/// client's configured `retry`.
+/// `query` can write, as an `INSERT ... SELECT` does, so `retry` covers only
+/// what fails before any of it leaves the client: taking a connection, and a
+/// connection found closed. A failure while it is being sent surfaces, because
+/// the server may have run the statement, and so does any later one from
+/// `next_block()`.
 ///
 /// # Errors
 ///
-/// A pool-acquire failure, or any error from issuing the query.
+/// A pool-acquire failure, or any error from issuing the query. After one from
+/// sending it the statement may have run.
 pub async fn execute_stream_via_pool(
     pool: &Arc<NativePool>,
     query_id: &str,
@@ -120,16 +121,21 @@ pub async fn execute_stream_via_pool(
             {
                 Ok(mut cursor) => {
                     cursor.hold_pool_slot(conn);
-                    Ok(cursor)
+                    Ok(Ok(cursor))
+                }
+                // The connection refused the command without writing it.
+                Err(e @ Error::Transient(_)) => {
+                    conn.poison();
+                    Err(e)
                 }
                 Err(e) => {
                     poison_unless_server_rejected(&conn, &e);
-                    Err(e)
+                    Ok(Err(e))
                 }
             }
         }
     })
-    .await
+    .await?
 }
 
 /// Poison `conn` unless the server merely rejected the statement.
@@ -154,7 +160,7 @@ fn poison_unless_server_rejected(conn: &ConnectionHandle, e: &Error) {
 /// connection instead of wedging the slot for every later borrower.
 #[non_exhaustive]
 pub struct TcpInsertSession {
-    handle: deadpool::managed::Object<crate::tcp::pool::TcpConnectionManager>,
+    handle: Object<TcpConnectionManager>,
     /// Set by [`Self::finish`] and [`Self::abort`]; while it is false the
     /// actor is still mid-INSERT and [`Drop`] must poison the connection.
     settled: bool,
@@ -177,22 +183,22 @@ impl TcpInsertSession {
     ///
     /// # Errors
     ///
-    /// [`Error::ServerException`] if the server rejected an earlier
-    /// block (full-duplex detection), or an I/O error from the writer.
+    /// [`Error::Custom`] if the block is over the 512 MiB cap, which sends
+    /// nothing and leaves the session open for a smaller one,
+    /// [`Error::ServerException`] if the server rejected an earlier block
+    /// (full-duplex detection), [`Error::TimedOut`] past the read timeout, or
+    /// an I/O error. After the last two the rows sent so far may be stored,
+    /// this block's included.
     pub async fn send_block(
         &self,
         column_bytes: Vec<u8>,
         num_columns: u64,
         num_rows: u64,
     ) -> Result<()> {
-        let result = self
-            .handle
+        // The connection poisons itself where the failure broke it.
+        self.handle
             .send_insert_block(column_bytes, num_columns, num_rows)
-            .await;
-        if let Err(ref e) = result {
-            poison_unless_server_rejected(&self.handle, e);
-        }
-        result
+            .await
     }
 
     /// Terminate the INSERT session and return the connection to the
@@ -201,9 +207,24 @@ impl TcpInsertSession {
     /// # Errors
     ///
     /// [`Error::ServerException`] if the server rejected the INSERT on
-    /// commit, or an I/O or drain-timeout error.
-    pub async fn finish(mut self) -> Result<()> {
-        let result = self.handle.finish_insert().await;
+    /// commit, [`Error::TimedOut`] if it did not take the end of the rows
+    /// within the read timeout, or an I/O error, which a server that has not
+    /// answered 30 s later is too.
+    ///
+    /// After any error but a server exception the outcome is unknown: the
+    /// server may have stored every row and its answer never arrived. Under
+    /// the codes 319 and 416 the server doesn't know either. Such an
+    /// error can be [retriable][Error::is_retriable], and sending the rows
+    /// again can store them twice. Where that matters, set
+    /// `insert_deduplication_token` on a table that deduplicates inserts.
+    pub async fn finish(self) -> Result<()> {
+        self.finish_within(None).await
+    }
+
+    /// [`Self::finish`] with `limit` on the whole of it, past which it fails
+    /// with [`Error::TimedOut`].
+    pub(crate) async fn finish_within(mut self, limit: Option<Duration>) -> Result<()> {
+        let result = self.handle.finish_insert_within(limit).await;
         if let Err(ref e) = result {
             poison_unless_server_rejected(&self.handle, e);
         }
@@ -258,13 +279,18 @@ pub async fn insert_native_via_pool(
     settings: &[(String, String)],
 ) -> Result<TcpInsertSession> {
     let conn = pool.get().await.map_err(map_pool_error)?;
+    open_insert(conn, query_id, sql, settings.to_vec()).await
+}
+
+/// [`insert_native_via_pool`] on a connection the caller holds.
+pub(crate) async fn open_insert(
+    conn: Object<TcpConnectionManager>,
+    query_id: &str,
+    sql: &str,
+    settings: Vec<(String, String)>,
+) -> Result<TcpInsertSession> {
     let server_columns = match conn
-        .begin_insert(
-            query_id.to_string(),
-            sql.to_string(),
-            settings.to_vec(),
-            Vec::new(),
-        )
+        .begin_insert(query_id.to_string(), sql.to_string(), settings, Vec::new())
         .await
     {
         Ok(cols) => cols,
@@ -290,43 +316,40 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::AsyncWriteExt;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::TcpListener;
 
     use crate::native::io::{ClickHouseRead, ClickHouseWrite};
     use crate::tcp::handshake::HandshakeConfig;
-    use crate::tcp::mock::{serve_one_handshake, write_schema_block, write_uint64_payload_block};
+    use crate::tcp::mock::{
+        serve_one_handshake, write_exception, write_schema_block, write_uint64_payload_block,
+    };
     use crate::tcp::pool::{ConnectKindConfig, PoolConfig, build_pool};
     use crate::tcp::protocol::{ClientPacketId, ServerPacketId};
     use crate::tcp::retry::is_retriable_transport;
 
     /// Build a one-connection pool against `addr`.
     fn pool_of(addr: String, max_size: usize) -> Arc<NativePool> {
+        pool_with(
+            addr,
+            PoolConfig {
+                max_size,
+                ..PoolConfig::default()
+            },
+        )
+    }
+
+    fn pool_with(addr: String, config: PoolConfig) -> Arc<NativePool> {
         Arc::new(
             build_pool(
                 vec![addr],
                 ConnectKindConfig::Plain,
                 HandshakeConfig::default(),
-                PoolConfig {
-                    max_size,
-                    ..PoolConfig::default()
-                },
+                config,
                 #[cfg(feature = "tls")]
                 crate::tls::TlsConfigSource::default(),
             )
             .expect("test pool builds"),
         )
-    }
-
-    async fn write_exception(sock: &mut TcpStream, code: i32, message: &str) {
-        sock.write_var_uint(ServerPacketId::Exception as u64)
-            .await
-            .unwrap();
-        sock.write_i32_le(code).await.unwrap();
-        sock.write_string(b"DB::Exception").await.unwrap();
-        sock.write_string(message.as_bytes()).await.unwrap();
-        sock.write_string(b"").await.unwrap();
-        AsyncWriteExt::write_u8(sock, 0).await.unwrap();
-        sock.flush().await.unwrap();
     }
 
     /// A rejected statement leaves the socket in a known-good state, so
@@ -368,15 +391,10 @@ mod tests {
     /// arrives as `Custom` would be treated as terminal.
     #[tokio::test]
     async fn insert_native_pool_error_stays_typed() {
-        // A listener bound then dropped frees its port, so connects to
-        // it are refused rather than hanging.
-        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let refusing = dead.local_addr().unwrap().to_string();
-        drop(dead);
+        let (_held, refusing) = crate::tcp::mock::refusing();
+        let refusing = refusing.to_string();
 
         let pool = pool_of(refusing, 1);
-        // `TcpInsertSession` is not `Debug`, so match rather than
-        // `expect_err`.
         // let-else, not `expect_err`: `TcpInsertSession` is not `Debug`.
         let Err(err) = insert_native_via_pool(&pool, "q", "INSERT INTO t FORMAT Native", &[]).await
         else {
@@ -483,6 +501,57 @@ mod tests {
 
         drop(conn);
         let _sock = server.await.unwrap();
+    }
+
+    /// A streamed statement can write, so once some of it has left the client a
+    /// failure surfaces instead of sending it a second time. One that fails
+    /// before that is tried again.
+    #[tokio::test]
+    async fn a_stream_is_sent_once_and_replayed_only_unsent() {
+        let policy = RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+        };
+        // (case, statement bytes, connections dropped before their handshake,
+        // connections the client opens, opens)
+        for (case, bytes, dropped, opened, opens) in [
+            ("cut off part-way", 64 << 20, 0, 1, false),
+            ("never sent", 16, 1, 2, true),
+        ] {
+            let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+            let addr = listener.local_addr().unwrap().to_string();
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count = Arc::clone(&accepted);
+            let server = tokio::spawn(async move {
+                let mut held = Vec::new();
+                loop {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    if count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= dropped {
+                        serve_one_handshake(&mut sock).await;
+                        // Reads no more, so a long statement stops part-way.
+                        held.push(sock);
+                    }
+                }
+            });
+            let pool = pool_with(
+                addr,
+                PoolConfig {
+                    max_size: 1,
+                    read_timeout: Some(Duration::from_millis(500)),
+                    ..PoolConfig::default()
+                },
+            );
+            let sql = "x".repeat(bytes);
+            let outcome = execute_stream_via_pool(&pool, "q", &sql, &[], &[], Some(policy)).await;
+            assert_eq!(outcome.is_ok(), opens, "{case}: {:?}", outcome.err());
+            assert_eq!(
+                accepted.load(std::sync::atomic::Ordering::SeqCst),
+                opened,
+                "{case}"
+            );
+            server.abort();
+        }
     }
 
     /// Releasing the slot at dispatch time would let the next `get()`

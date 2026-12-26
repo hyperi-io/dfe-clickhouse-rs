@@ -16,9 +16,9 @@
 //! ## Chunked-packet protocol
 //!
 //! ClickHouse 24.x added an optional chunked-packet mode gated on
-//! revision 54470, which grows the addendum by two mode strings. This
-//! client's revision pin is 54459, below the gate, so omitting the
-//! strings advertises the unchunked protocol and the server falls back.
+//! revision 54470, which grows the addendum by one mode string a direction.
+//! `writer::send_addendum` declines it both ways, so packet framing never
+//! changes.
 
 use crate::error::Result;
 use crate::native::io::{ClickHouseRead, ClickHouseWrite};

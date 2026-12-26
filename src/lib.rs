@@ -19,6 +19,7 @@ pub mod native;
 #[cfg(feature = "tcp")]
 mod worker;
 
+mod codes;
 pub mod error;
 
 pub mod sql;

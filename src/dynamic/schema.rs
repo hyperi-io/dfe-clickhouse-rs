@@ -11,8 +11,8 @@
 
 //! Schema reflection for dynamic inserts.
 //!
-//! Fetches column definitions from `system.columns`, over HTTP or the native
-//! protocol, and caches them with a TTL. Each column's parsed type (carried on
+//! Fetches column definitions from `system.columns` and the table's comment from
+//! `system.tables`, over HTTP or the native protocol, and caches them with a TTL. Each column's parsed type (carried on
 //! [`ColumnDef`]) drives the runtime RowBinary encoding in [`super::encode`].
 
 use std::collections::HashMap;
@@ -134,13 +134,15 @@ struct SysColumn {
 }
 
 /// The `system.columns` projection a schema is read from, on either transport.
-/// A scalar subquery is Nullable, so `ifNull` keeps `table_comment` a String.
+/// A scalar subquery is Nullable, so `ifNull` keeps `table_comment` a String,
+/// and a comment can hold any bytes, so `toValidUTF8` keeps both readable.
 ///
 /// `{database:String}` and `{table:String}` are server-side parameters: HTTP
 /// sends them as `param_*` request parameters and TCP in the Query packet's
 /// parameters section, so no value is ever part of the SQL text.
-const SYSTEM_COLUMNS_SQL: &str = "SELECT name, type AS col_type, default_kind, comment, \
-     ifNull((SELECT comment FROM system.tables \
+const SYSTEM_COLUMNS_SQL: &str = "SELECT name, type AS col_type, default_kind, \
+     toValidUTF8(comment) AS comment, \
+     ifNull((SELECT toValidUTF8(comment) FROM system.tables \
      WHERE database = {database:String} AND name = {table:String}), '') AS table_comment \
      FROM system.columns \
      WHERE database = {database:String} AND table = {table:String} \
@@ -171,12 +173,12 @@ fn tcp_param(value: &str) -> String {
 /// Rows to schema, whichever transport read them; empty means no such table.
 fn schema_from_system_columns(
     full_table: String,
-    rows: Vec<SysColumn>,
+    mut rows: Vec<SysColumn>,
 ) -> Result<Arc<DynamicSchema>, DynamicError> {
-    let Some(first) = rows.first() else {
+    let Some(first) = rows.first_mut() else {
         return Err(DynamicError::EmptySchema { table: full_table });
     };
-    let comment = first.table_comment.clone();
+    let comment = std::mem::take(&mut first.table_comment);
     let columns = rows
         .into_iter()
         .map(|r| {
@@ -187,7 +189,7 @@ fn schema_from_system_columns(
     Ok(Arc::new(schema))
 }
 
-/// Fetch a table's schema from `system.columns` over HTTP, failing with
+/// Fetch a table's schema over HTTP, failing with
 /// [`crate::Error::TimedOut`] once `bound` passes.
 ///
 /// Columns come back in declaration order. Shared rather than owned, so the
@@ -219,7 +221,7 @@ pub async fn fetch_dynamic_schema(
     schema_from_system_columns(full_table, rows)
 }
 
-/// Fetch a table's schema from `system.columns` over the native protocol,
+/// Fetch a table's schema over the native protocol,
 /// failing with [`crate::Error::TimedOut`] once `bound` passes.
 ///
 /// # Errors
