@@ -76,7 +76,8 @@ pub enum DynamicError {
     /// The insert failed in transit (a timeout, a connection that broke or
     /// closed), its connection never opened (an unreachable server, a rejected
     /// login, an unreadable CA file, a certificate refusal), the login lacks a
-    /// grant, or the server failed with a code no value can raise: a full disk,
+    /// grant, or the server failed with a code in the
+    /// [`is_retriable_code`][crate::Error::is_retriable_code] table: a full disk,
     /// a memory limit, too many parts. The rows are not at fault, so the batch
     /// is retriable. Rows already sent may be stored.
     #[error("transport failure inserting into '{table}': {source}")]

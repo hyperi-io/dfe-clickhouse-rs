@@ -109,7 +109,7 @@ What each variant means, over either transport:
 
 `Error::is_retriable_code` holds the rule: a code is retriable only where no value in a row can raise it. A dead letter keeps its rows, but a batch retried for ever stops its table, so a code a value can raise, or one this crate doesn't know, reads as `EncodingError`.
 
-The exception is a server short of time or memory (159, 173 and 241). Every batch raises those while it lasts, but one very large row can too, so cap the attempts or split the batch.
+The exception is a server short of time, memory or disk (159, 173, 241, 243 and 74 to 76). Every batch raises those while it lasts, but one row can too: a very large one, or one that a view hands to `file()` or an executable function. So cap the attempts or split the batch.
 
 Some retriable codes wait for someone to act: a rejected login, a missing grant, a full disk (243) or a dropped table (60). Back off between attempts, and alert.
 

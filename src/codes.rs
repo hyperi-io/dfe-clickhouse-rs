@@ -13,8 +13,10 @@
 //! dead letter keeps the row. A code that could be either is off the lists, and
 //! so is one this crate has never seen.
 //!
-//! The exception is a server short of time or memory (159, 173 and 241). Every
-//! batch raises those while it lasts, though one very large row can too.
+//! The exception is a server short of time, memory or disk (159, 173, 241, 243
+//! and 74 to 76). Every batch raises those while it lasts, and dead-lettering
+//! through it would empty the queue. One row can too: a very large one, or one a
+//! view hands to `file()` or an executable function.
 //!
 //! Names are from the server's `src/Common/ErrorCodes.cpp`.
 
@@ -82,10 +84,12 @@ const FIXABLE: &[i32] = &[
     710, // FAULT_INJECTED
     734, // CANNOT_WRITE_AFTER_BUFFER_CANCELED
     // The OS, or the disk under the table. `file()` in a view opens a path a row
-    // names, and an executable function a row crashes breaks its pipe, so the codes
-    // those two raise are off the list.
+    // names, so `FILE_DOESNT_EXIST` and `DATABASE_ACCESS_DENIED` are off the list.
     23,  // CANNOT_READ_FROM_ISTREAM
     24,  // CANNOT_WRITE_TO_OSTREAM
+    74,  // CANNOT_READ_FROM_FILE_DESCRIPTOR
+    75,  // CANNOT_WRITE_TO_FILE_DESCRIPTOR
+    76,  // CANNOT_OPEN_FILE -- also a disk with no inode left
     77,  // CANNOT_CLOSE_FILE
     83,  // DIRECTORY_DOESNT_EXIST
     84,  // DIRECTORY_ALREADY_EXISTS
@@ -353,9 +357,9 @@ mod tests {
         ];
         assert_eq!(TRANSIENT, replayed);
         assert!(replayed.into_iter().all(is_retriable));
-        assert_eq!(FIXABLE.len(), 214);
+        assert_eq!(FIXABLE.len(), 217);
         for code in [
-            60, 81, 192, 193, 194, 195, 218, 243, 394, 497, 499, 516, 735,
+            60, 74, 75, 76, 81, 192, 193, 194, 195, 218, 243, 394, 497, 499, 516, 735,
         ] {
             assert!(is_retriable(code) && !is_transient(code), "{code}");
         }
@@ -366,7 +370,7 @@ mod tests {
     #[test]
     fn a_code_a_row_can_raise_is_not_retriable() {
         for code in [
-            6, 10, 26, 27, 38, 41, 49, 53, 70, 72, 74, 75, 76, 117, 153, 160, 246, 290, 321, 349,
+            6, 10, 26, 27, 38, 41, 49, 53, 70, 72, 107, 117, 153, 160, 246, 290, 291, 321, 349,
             395, 407, 469, 632, 691, 1000, 1001, 1002, 12_345, -1, 0,
         ] {
             assert!(!is_retriable(code), "{code}");

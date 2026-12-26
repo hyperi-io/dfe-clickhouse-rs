@@ -222,7 +222,9 @@ impl Error {
     /// A code is retriable only where no value in a row can raise it, through
     /// an INSERT or a view, and a code this crate doesn't know is not. A caller
     /// that dead-letters the rest keeps the rows, where one that retried them
-    /// could hold its table for ever.
+    /// could hold its table for ever. A server short of time, memory or disk is
+    /// the exception (159, 173, 241, 243 and 74 to 76): one row can cause those
+    /// too, so cap the attempts.
     ///
     /// Some clear on their own (a timeout, a memory limit, too many parts). The
     /// rest wait for someone: a full disk, a missing grant, a rejected login, a

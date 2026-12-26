@@ -1367,6 +1367,7 @@ mod tests {
             (122, "Block structure mismatch", "schema"),
             (218, "Table is dropped", "schema"),
             (252, "Too many parts", "server"),
+            (75, "Cannot write to file", "server"),
             (164, "Cannot execute in readonly mode", "server"),
             (241, "Memory limit exceeded", "server"),
             (243, "Cannot reserve", "server"),
