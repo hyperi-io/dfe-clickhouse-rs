@@ -29,13 +29,13 @@ works until an enclosing type writes its data first, so
 
 `Ring`, `LineString`, `Polygon`, `MultiLineString` and `MultiPolygon` read and insert as the arrays of `Point` they are on the wire.
 
-Reads reject `AggregateFunction`, a named `Tuple` such as `Tuple(a UInt8, b String)`, and the `Interval` types by name. They reject a `Nested` column as well, which the server keeps under `flatten_nested = 0`. Under the default `flatten_nested = 1` it splits a `Nested` column into one `Array` per field, and those read. A runtime-schema insert rejects `Tuple`, `Variant`, `Dynamic`, `BFloat16`, `Time`, `Time64` and `AggregateFunction`.
+Reads reject `AggregateFunction`, a named `Tuple` such as `Tuple(a UInt8, b String)`, and the `Interval` types by name. They reject a `Nested` column as well, which the server keeps under `flatten_nested = 0`. Under the default `flatten_nested = 1` it splits a `Nested` column into one `Array` per field, and those read. The runtime-schema encoder rejects `Tuple`, `Variant`, `Dynamic`, `BFloat16`, `Time`, `Time64`, `AggregateFunction`, the `Interval` types and a `Map` whose key isn't `String` or `LowCardinality(String)`. An insert into a table with such a column still works where the column has a default and no row supplies it.
 
 ## Semi-structured
 
 `Variant(T1..Tn)`, `Dynamic` and `JSON` all decode to their per-row document text. `Object('json')` is the experimental type the native `JSON` type replaced, and current servers no longer have it. The codec decodes it as a plain String, for a server old enough to send one.
 
-A `JSON` value travels as text in both directions. An insert sends it as a string, declared `String` over TCP and read as one over HTTP under `input_format_binary_read_json_as_string`, and the server converts. Every query asks for `output_format_native_write_json_as_string=1` by default, so it comes back as text. That holds at any depth, so `Nullable(JSON)`, `Array(JSON)` and `Map(K, JSON)` insert as well.
+A `JSON` value travels as text in both directions. An insert sends it as a string, declared `String` over TCP and read as one over HTTP under `input_format_binary_read_json_as_string`, and the server converts. Every query asks for `output_format_native_write_json_as_string=1` by default, so it comes back as text. That holds at any depth, so `Nullable(JSON)`, `Array(JSON)` and `Map(String, JSON)` insert as well.
 
 `JSON(max_dynamic_paths=N, max_dynamic_types=N, SKIP path, SKIP REGEXP 're')`
 and typed paths such as ``JSON(`a.b` UInt32)`` read and insert like plain

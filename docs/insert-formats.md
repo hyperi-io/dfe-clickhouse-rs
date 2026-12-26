@@ -8,7 +8,7 @@ ClickHouse's [format benchmark](https://clickhouse.com/blog/clickhouse-input-for
 
 ## What this crate sends
 
-The format each insert path puts on the wire:
+Only `clickhouse::Client::insert` goes through upstream's own encoder:
 
 | Path | Format | Transport |
 |---|---|---|
@@ -63,7 +63,7 @@ Without either check a stale schema's bytes are read as the new type: "abc" sent
 
 Neither format has a per-row default. An INSERT names the required columns and the defaulted ones its rows supply, the server fills the rest from their DEFAULT expressions, and rows that supply a different set go to another INSERT. Over HTTP up to four of those stay open at once, and a fifth set commits the oldest first. Over TCP a row that supplies a different set commits the rows so far and opens a new INSERT.
 
-So an error late in a batch can follow rows the server has committed. The INSERT that failed may be stored as well: after a `DynamicError::Transport` from a write or from `end()` the server can have committed it and the answer never arrived. Once a send or a commit fails, every later call on that insert fails too, so it never reports rows the server didn't take. Retry the whole batch where duplicates are harmless or the table deduplicates inserts: a `ReplicatedMergeTree`, or a `MergeTree` with `non_replicated_deduplication_window` set.
+So an error late in a batch can follow rows the server has committed. The INSERT that failed may be stored as well: after a `DynamicError::Transport` from a write or from `end()` the server may have committed it without its answer reaching the client. Once a send or a commit fails, every later call on that insert fails too, so it never reports rows the server didn't take. Retry the whole batch where duplicates are harmless or the table deduplicates inserts: a `ReplicatedMergeTree`, or a `MergeTree` with `non_replicated_deduplication_window` set.
 
 Where the client sets `insert_deduplication_token`, each INSERT gets that token plus the defaulted columns its rows supply and a count of the earlier INSERTs with that set. The INSERTs of one batch then do not suppress each other, and a retry of the same rows in the same order, over the same transport, lands once. When a batch's rows carry more than one set of defaulted columns, HTTP and TCP group them into INSERTs differently, so a retry over the other transport can derive different tokens.
 

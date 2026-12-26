@@ -14,9 +14,9 @@ hand. Release notes also appear on the GitHub Releases page, one per tag.
 
 ### API changes
 
-* **dynamic:** `DynamicError::EncodingError` and `DynamicError::SchemaMismatch` have a `code` field, so code that builds one adds `code: None` and a pattern that names every field adds `..`
-* **tcp:** `tcp::pool::build_pool` takes a `tls::TlsConfigSource` in place of `TcpTls`, which is gone: `TcpTls::NotConfigured` is `TlsConfigSource::default()` and `TcpTls::Resolved(config)` is `TlsConfigSource::Explicit(config)`
-* **tcp:** `TcpConnectionManager::kind` is a `ConnectKindConfig`, and `ConnectKind::TlsFailClosed` is gone, because a trust that can't be read fails the connection that needs it
+* **dynamic:** `DynamicError::EncodingError` and `DynamicError::SchemaMismatch` have a `code` field. Add `code: None` where you build one, and `..` to a pattern that names every field
+* **tcp:** `tcp::pool::build_pool` takes a `tls::TlsConfigSource` in place of `TcpTls`. Write `TlsConfigSource::default()` for `TcpTls::NotConfigured` and `TlsConfigSource::Explicit(config)` for `TcpTls::Resolved(config)`
+* **tcp:** `TcpConnectionManager::kind` is a `ConnectKindConfig`. Match `ConnectKindConfig::Plain` and `ConnectKindConfig::Tls { server_name }` there. Drop any arm for `TcpTls::ConfiguredButFailed` or `ConnectKind::TlsFailClosed`, because a trust that can't be read fails the connection with `Error::Connect`
 
 ## [0.1.12](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.11...v0.1.12) (2026-12-20)
 
