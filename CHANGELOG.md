@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [0.1.15](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.14...v0.1.15) (2026-12-28)
+
+### Bug Fixes
+
+* **docs:** say on crates.io what the crate does ([8fd46e1](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/8fd46e134f39d10f1e0010f32d641b5120c48c6b))
+
 ## [0.1.14](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.13...v0.1.14) (2026-12-26)
 
 ### Bug Fixes
