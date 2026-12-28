@@ -94,6 +94,19 @@ Each feature, its module and what it owns:
 
 Adding to the default set later is non-breaking. Removing from it is not.
 
+## Connecting
+
+```rust,ignore
+let client = TcpClient::new_tls("ch1.example.com:9440", "ch.example.com")
+    .with_addrs(["ch1.example.com:9440", "ch2.example.com:9440"])
+    .with_user("app")
+    .with_password(password)
+    .with_database("events")
+    .with_pool_size(8);
+```
+
+`new` connects without TLS. The second argument of `new_tls` is the name the server's certificate has to hold. Each new connection tries the addresses in turn. A query that's already running stays with its server and fails with it.
+
 ## One codec and one client over both transports
 
 `src/native/` encodes and decodes the Native format for both transports.

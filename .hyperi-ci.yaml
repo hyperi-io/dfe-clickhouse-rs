@@ -9,6 +9,10 @@
 
 classification: oss
 
+description:
+  headline: Adds a native TCP client beside the official ClickHouse Rust crate.
+  subline: Inserts JSON rows as binary, with no struct for each table.
+
 language: rust
 quality:
   enabled: true

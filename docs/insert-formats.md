@@ -17,6 +17,8 @@ Only `clickhouse::Client::insert` goes through upstream's own encoder:
 | `TcpClient::insert_native` | Native, columnar | native TCP |
 | `clickhouse::Client::insert::<T>` | RowBinaryWithNamesAndTypes, or RowBinary with validation off | HTTP (upstream, unchanged) |
 
+The [type support](type-support.md) page lists the column types a dynamic insert rejects.
+
 There is no JSONEachRow path. `DynamicInsert` takes the same `Map<String, Value>` rows a JSON encoder would, and the server parses no row text beyond the documents bound for `JSON` columns. Over native TCP the choice doesn't exist: the protocol accepts Native format and nothing else.
 
 `DynamicInsert` writes each row as RowBinary for HTTP or into a Native block for TCP, against the column types the schema cache holds.
@@ -67,9 +69,9 @@ Over HTTP that is the oldest. A TCP connection carries one INSERT at a time, so 
 
 A batch given up on half way can therefore be partly stored, over either transport. Dropping the insert can't take back an INSERT that a later row committed, or blocks the server wrote from one still open.
 
-So an error late in a batch can follow rows the server has committed. The INSERT that failed may be stored as well: after a `DynamicError::Transport` from a write or from `end()` the server may have committed it without its answer reaching the client. Once a send or a commit fails, every later call on that insert returns the same error, so it never reports rows the server didn't take. Retry the whole batch where duplicates are harmless or the table deduplicates inserts: a `ReplicatedMergeTree`, or a `MergeTree` with `non_replicated_deduplication_window` set.
+So an error late in a batch can follow rows the server has committed. The INSERT that failed may be stored as well: after a `DynamicError::Transport` from a write or from `end()` the server may have committed it without its answer reaching the client. Once a send or a commit fails, every later call on that insert returns the same error, so it never reports rows the server didn't take. Retry the whole batch where duplicates are harmless. Where they aren't, the table has to deduplicate inserts (a `ReplicatedMergeTree`, or a `MergeTree` with `non_replicated_deduplication_window` set) and the retry has to keep to the conditions below.
 
-Where the client sets `insert_deduplication_token`, each INSERT gets that token plus the defaulted columns its rows supply and a count of the earlier INSERTs with that set. The INSERTs of one batch then do not suppress each other, and a retry of the same rows in the same order, over the same transport, lands once. HTTP and TCP can group a batch with more than one set of defaulted columns into INSERTs differently, so a retry over the other transport can store rows twice, or have rows suppressed that were never stored.
+Where the client sets `insert_deduplication_token`, each INSERT gets that token plus the defaulted columns its rows supply and a count of the earlier INSERTs with that set. The INSERTs of one batch then do not suppress each other, and a retry of the same rows in the same order, over the same transport, lands once while the table still holds the token. That takes a table that deduplicates inserts, and a retry inside its deduplication window. HTTP and TCP can group a batch with more than one set of defaulted columns into INSERTs differently, so a retry over the other transport can store rows twice, or have rows suppressed that were never stored.
 
 A row that supplies no column at all, on a table where every column has a default, goes over HTTP as `RowBinaryWithDefaults` with every column flagged, so no value crosses the wire. Over TCP such a row is rejected with `DynamicError::EncodingError`.
 
@@ -82,16 +84,27 @@ The server parses JSONEachRow against the table's types, so it maps a string to 
 - An integer is taken as an IPv4 address. The server rejects it with code 27.
 - An integer is checked against its column's width, where the server wraps it: 300 lands in a `UInt8` as 44.
 
+## What a row may leave out
+
+Nothing in a row is an error for being missing or extra:
+
+- A key the table has no column for is dropped.
+- A column the row doesn't have takes its `DEFAULT`, or its type's zero where it has none and isn't `Nullable`.
+- An explicit `null` counts as a value, so a column that isn't `Nullable` stores its type's zero and not its `DEFAULT`.
+- A column added to the table is unknown until the cached schema expires, and its key is dropped until then.
+
 ## Native against HTTP RowBinary
 
-Run on 2026-11-01 against ClickHouse 26.3.21.7. The same rows go through `UnifiedClient::dynamic_insert` three ways: HTTP RowBinary with LZ4, HTTP RowBinary uncompressed, and native TCP. Native TCP has no compressed option, because this crate negotiates no block codec on the native protocol.
+Run on 2026-12-27 against ClickHouse 26.12.8.12. The same rows go through `UnifiedClient::dynamic_insert` three ways: HTTP RowBinary with LZ4, HTTP RowBinary uncompressed, and native TCP. Native TCP has no compressed option, because this crate negotiates no block codec on the native protocol.
 
-At 100k rows native finished in about half the time and used 16-36% less server CPU. It cost 7-32% more client CPU, because the client builds the columns. At 10k rows the server CPU gap sat inside the noise. Uncompressed, both sent about 32 MB per 100k rows, and HTTP with LZ4 sent 6.4 MB.
+At 100k rows native finished in 21% less time and used 22% less server CPU. It cost 48% more client CPU than uncompressed HTTP, because the client builds the columns, and 4 to 19% more than HTTP with LZ4. Uncompressed, both sent about 32 MB per 100k rows, and HTTP with LZ4 sent 6.3 MB.
+
+Client and server shared one machine, so the time leaves out the network. On a real link the 5 times more bytes count against native. The official client's typed inserts weren't measured.
 
 The setup:
 
-- Server: `clickhouse/clickhouse-server:26.3.21.7` in Docker, default settings, on a 32-core x86_64 VM that was running other builds at the same time.
-- Client: `examples/insert_bench.rs`, release build, on the same VM over loopback.
+- Server: `clickhouse/clickhouse-server:26.12.8.12` in Docker, default settings, on an AWS i8g.8xlarge (32 arm64 cores) with a load average of about 5.
+- Client: `examples/insert_bench.rs`, release build, on the same machine over loopback.
 - Table: the `CREATE` in that file. `DateTime64(3, 'UTC')`, `LowCardinality(String)`, `String`, `UInt16`, `UInt64`, `Int32`, `Nullable(String)`, `Map(LowCardinality(String), String)`, `Array(String)` and `JSON(max_dynamic_paths=2048)`, on `MergeTree`. Rows are a web-access event, about 320 bytes each uncompressed.
 
 The method:
@@ -110,22 +123,22 @@ Per batch, pass 1 / pass 2:
 
 | Path | Rows | Client CPU ms | Server CPU ms |
 |---|---|---|---|
-| HTTP RowBinary, LZ4 | 10k | 46.1 / 51.9 | 93.8 / 92.4 |
-| HTTP RowBinary, uncompressed | 10k | 58.5 / 52.8 | 100.2 / 113.1 |
-| Native TCP | 10k | 62.7 / 81.0 | 75.8 / 95.0 |
-| HTTP RowBinary, LZ4 | 100k | 616.5 / 568.2 | 1,205.5 / 1,061.9 |
-| HTTP RowBinary, uncompressed | 100k | 553.6 / 522.9 | 997.4 / 1,111.3 |
-| Native TCP | 100k | 658.6 / 692.0 | 772.1 / 888.7 |
+| HTTP RowBinary, LZ4 | 10k | 12.6 / 13.5 | 32.4 / 32.5 |
+| HTTP RowBinary, uncompressed | 10k | 9.9 / 10.1 | 32.1 / 32.1 |
+| Native TCP | 10k | 14.6 / 14.5 | 26.2 / 25.8 |
+| HTTP RowBinary, LZ4 | 100k | 112.0 / 128.2 | 301.3 / 300.9 |
+| HTTP RowBinary, uncompressed | 100k | 89.5 / 90.1 | 302.8 / 302.8 |
+| Native TCP | 100k | 133.1 / 133.5 | 235.9 / 234.9 |
 
 Bytes and elapsed time for the same batches:
 
 | Path | Rows | Bytes received | Elapsed ms |
 |---|---|---|---|
-| HTTP RowBinary, LZ4 | 10k | 641,347 | 138.5 / 144.0 |
-| HTTP RowBinary, uncompressed | 10k | 3,174,140 / 3,175,338 | 166.3 / 165.6 |
-| Native TCP | 10k | 3,191,159 | 104.4 / 125.4 |
-| HTTP RowBinary, LZ4 | 100k | 6,411,370 | 2,281.2 / 1,626.8 |
-| HTTP RowBinary, uncompressed | 100k | 32,592,605 / 32,599,595 | 1,547.6 / 1,644.5 |
-| Native TCP | 100k | 32,111,718 | 798.7 / 920.2 |
+| HTTP RowBinary, LZ4 | 10k | 435,156 | 36.8 / 37.0 |
+| HTTP RowBinary, uncompressed | 10k | 3,203,525 / 3,181,431 | 35.3 / 35.3 |
+| Native TCP | 10k | 3,191,171 / 3,191,159 | 31.6 / 31.3 |
+| HTTP RowBinary, LZ4 | 100k | 6,414,859 / 6,220,744 | 306.3 / 305.3 |
+| HTTP RowBinary, uncompressed | 100k | 32,600,175 | 306.2 / 306.1 |
+| Native TCP | 100k | 32,111,718 / 32,111,730 | 241.2 / 240.0 |
 
-The single runs spread wide on the shared VM: 1,720-3,305 ms elapsed for the LZ4 cell at 100k in pass 1. Treat a gap smaller than that spread as noise.
+Every run stayed within 10% of its cell's median elapsed time.

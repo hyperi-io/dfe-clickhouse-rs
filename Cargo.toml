@@ -12,13 +12,12 @@ version = "0.1.0"
 edition = "2024"
 # Upstream's MSRV, kept equal to its `rust-version`.
 rust-version = "1.89.0"
-description = "HyperI extensions for the official ClickHouse Rust client: TCP transport, dynamic inserts, unified client"
+description = "Adds a native TCP client beside the official ClickHouse Rust crate. Inserts JSON rows as binary, with no struct for each table."
 authors = ["HYPERI PTY LIMITED <dev@hyperi.io>"]
 license = "Apache-2.0"
 repository = "https://github.com/hyperi-io/dfe-clickhouse-rs"
 documentation = "https://docs.rs/dfe-clickhouse"
-# The crates.io page. README.md stays the GitHub front page and the docs.rs crate docs.
-readme = "docs/crate.md"
+readme = "README.md"
 publish = true
 keywords = ["clickhouse", "database", "tcp", "tokio"]
 categories = ["database", "asynchronous"]
@@ -97,6 +96,10 @@ testcontainers = ">=0.29.2, <0.30"
 # Wire matrix TLS: a CA and a localhost certificate minted per run, so no key is committed.
 rcgen = { version = ">=0.14.12, <0.15", default-features = false, features = ["aws_lc_rs", "pem"] }
 proptest = { version = ">=1.12.0, <2", default-features = false, features = ["std", "bit-set"] }
+
+[[example]]
+name = "quickstart"
+required-features = ["dynamic", "unified"]
 
 [[example]]
 name = "insert_bench"

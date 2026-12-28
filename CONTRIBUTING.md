@@ -80,7 +80,7 @@ Extensions to the official ClickHouse Rust client, in a separate crate that depe
 
 | Path | Holds |
 |---|---|
-| `src/lib.rs` | crate root, the feature-gated module layers, and the README as the crate docs |
+| `src/lib.rs` | crate root, the feature-gated module layers, and the README as the crate docs. crates.io shows the README too, so its links are full URLs |
 | `src/ext.rs` | extension traits on `clickhouse::Client`, plus the typed server-exception parser |
 | `src/native/` | the Native wire codec -- HOT PATH, every row this crate reads or writes passes through it |
 | `src/tcp/` | the TCP transport: connect, handshake, connection actor, pool, retry, protocol, reader, writer |
@@ -90,7 +90,7 @@ Extensions to the official ClickHouse Rust client, in a separate crate that depe
 | `src/error.rs`, `src/codes.rs`, `src/sql.rs` | the error type, the retriable server codes and SQL quoting |
 | `tests/wire_docker.rs` | the type matrix against a pinned ClickHouse in Docker |
 | `tests/*_live.rs` | ignored by default -- they need a ClickHouse cluster |
-| `docs/` | the architecture, coverage, insert formats, type support, the unified client, and `crate.md`, the crates.io page |
+| `docs/` | the architecture, coverage, insert formats, type support and the unified client |
 
 ### Commands that prove a change
 

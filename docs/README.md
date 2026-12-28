@@ -1,6 +1,6 @@
 # dfe-clickhouse docs
 
-Start at the [README](../README.md): it is the GitHub front page, and docs.rs renders it as the crate docs. [crate.md](crate.md) is the crates.io page, so a change to what the crate offers lands in both.
+Start at the [README](../README.md). GitHub, crates.io and docs.rs all show it.
 
 Design rationale lives in code comments at the point of use, so a file cherry-picked into another repository takes its reasoning with it.
 
