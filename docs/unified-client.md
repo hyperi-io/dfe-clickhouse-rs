@@ -1,6 +1,6 @@
 # Unified client: one entry point over two transports
 
-Why this design exists, for anyone weighing it for upstream. The code is in `src/unified.rs`.
+`UnifiedClient` runs `execute`, `ping`, `fetch_columns` and `dynamic_insert` over HTTP or native TCP, so the transport can come from your config. Typed rows and bound parameters stay on `clickhouse::Client`. The code is in `src/unified.rs`.
 
 `clickhouse::Client` speaks HTTP and nothing else. A native-TCP client is a
 separate type with no shared interface, so a consumer that picks its transport
@@ -63,7 +63,7 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Reads over both transports. clickhouse::Client and ClickHouse server are external.* Up: [L3 Components -- dfe-clickhouse](architecture.md).
 
-`fetch_columns` returns column-wise `Columns` on either arm. The HTTP path sends `client_protocol_version`, so the server writes the revision of the Native format the TCP handshake negotiates, and decodes it with this crate's Native codec rather than upstream's reader, which rejects `JSON`, `Variant` and `Dynamic`. One codec serves both transports, which is why a `JSON` column reads the same over each.
+`fetch_columns` returns column-wise `Columns` on either arm. A query `WITH TOTALS` or with `extremes` is the exception: over HTTP those rows come back among the ordinary ones, because the format doesn't mark them. The HTTP path sends `client_protocol_version`, so the server writes the revision of the Native format the TCP handshake negotiates, and decodes it with this crate's Native codec rather than upstream's reader, which rejects `JSON`, `Variant` and `Dynamic`. One codec serves both transports, which is why a `JSON` column reads the same over each.
 
 `dynamic_insert` resolves the schema through whichever transport is configured and returns a `DynamicInsert` bound to it. The first write reads the schema, or takes it from the cache, so opening an insert touches no server. Encoding is RowBinaryWithNamesAndTypes for HTTP and Native columnar for TCP, sharing the encoder.
 
@@ -80,7 +80,15 @@ The schema has the table's `COMMENT` and each column's.
 
 ## When an insert fails
 
-Test `DynamicError::is_retriable()`, not the variant:
+With `clickhouse::Client` alone, in the default build, turn its error into this crate's:
+
+```rust,ignore
+if let Err(e) = insert.end().await {
+    let again = dfe_clickhouse::Error::from(e).is_retriable();
+}
+```
+
+For a `dynamic_insert`, test `DynamicError::is_retriable()`, not the variant:
 
 ```rust,ignore
 match insert.end().await {
