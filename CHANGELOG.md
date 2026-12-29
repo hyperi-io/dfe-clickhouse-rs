@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [0.1.17](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.16...v0.1.17) (2026-12-29)
+
+### Bug Fixes
+
+* **tcp:** fail an insert whose block send was dropped ([001a590](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/001a590cf773b1d791192eb062374d1cfe019b3d))
+
 ## [0.1.16](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.15...v0.1.16) (2026-12-29)
 
 ### Bug Fixes
