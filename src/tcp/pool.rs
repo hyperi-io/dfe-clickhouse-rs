@@ -8,8 +8,8 @@
 //! [`deadpool::managed::Pool`] so callers can acquire ready-to-use
 //! connections without having to drive the connect + handshake +
 //! actor-spawn sequence themselves. `recycle` returns the handle when
-//! it is alive (i.e. not poisoned by an I/O failure mid-command) and
-//! drops it otherwise -- the next caller then sees a freshly
+//! it is alive (i.e. not poisoned by an I/O failure or a failed INSERT)
+//! and drops it otherwise -- the next caller then sees a freshly
 //! handshaken connection courtesy of `Manager::create`.
 //!
 //! # Recycle semantics

@@ -120,7 +120,7 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const MAX_INSERT_BLOCK_BYTES: usize = 512 * 1024 * 1024;
 
 /// Runtime state of the actor. `Idle` post-handshake, between commands,
-/// and after FinishInsert or a surfaced Exception; `InsertActive`
+/// and after an INSERT that left its connection usable; `InsertActive`
 /// between a successful `BeginInsert` and its matching `FinishInsert`.
 ///
 /// A runtime enum rather than type-state: the actor is a single
@@ -182,9 +182,9 @@ pub(crate) enum ConnectionCmd {
         reply: oneshot::Sender<Result<()>>,
     },
     /// Terminate an INSERT session. The actor writes the empty-block
-    /// sentinel, drains response packets to EndOfStream (or surfaces
-    /// an Exception that arrives in between), then returns the actor
-    /// to [`ActorState::Idle`] so the connection can be reused. `limit`
+    /// sentinel and drains response packets to EndOfStream (or surfaces
+    /// an Exception that arrives in between). Success returns it to
+    /// [`ActorState::Idle`]; any failure poisons the connection. `limit`
     /// bounds the whole of it.
     FinishInsert {
         limit: Option<Duration>,
@@ -473,8 +473,8 @@ impl ConnectionHandle {
     }
 
     /// Terminate an in-flight INSERT session: write the empty Data block
-    /// the server takes as end-of-input, drain to EndOfStream, and
-    /// return to `Idle` so the connection can be reused.
+    /// the server takes as end-of-input and drain to EndOfStream. The
+    /// connection can be reused only after `Ok`.
     ///
     /// # Errors
     ///
@@ -493,14 +493,18 @@ impl ConnectionHandle {
 
     /// [`Self::finish_insert`] with `limit` on the whole of it in place of the
     /// read timeout and the 30 s, past which it fails with [`Error::TimedOut`]
-    /// and poisons the connection.
+    /// and poisons the connection. Dropping the future poisons it too, because
+    /// nobody then hears whether the server took the rows.
     pub(crate) async fn finish_insert_within(&self, limit: Option<Duration>) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.inner
             .send(ConnectionCmd::FinishInsert { limit, reply })
             .await
             .map_err(cut_off_by_close)?;
-        rx.await.map_err(|_| {
+        let abandoned = PoisonOnDrop::arm(&self.poisoned);
+        let finished = rx.await;
+        abandoned.disarm();
+        finished.map_err(|_| {
             may_be_stored(cut_off("tcp: connection actor dropped finish_insert reply"))
         })?
     }
@@ -980,10 +984,10 @@ impl ConnectionActor {
 
     /// Send one Native block during an in-flight INSERT, draining
     /// already-queued server packets first: a constraint-violating row
-    /// in block N surfaces on block N+1's send, with no socket teardown.
+    /// in block N surfaces on block N+1's send.
     ///
-    /// State returns to `Idle` on Exception or I/O failure; a successful
-    /// write keeps the session in `InsertActive`.
+    /// An exception or an I/O failure ends the session and poisons the
+    /// connection. A successful write keeps the session in `InsertActive`.
     async fn do_send_insert_block(
         &mut self,
         column_bytes: Vec<u8>,
@@ -1083,8 +1087,9 @@ impl ConnectionActor {
     /// Terminate an INSERT session: write the empty-block sentinel and
     /// drain response packets to EndOfStream (or surface an Exception).
     /// `limit` bounds the two together. Without one the write has the read
-    /// timeout and the drain [`DRAIN_TIMEOUT`]. Caller's `handle()` arm returns
-    /// the actor to Idle regardless of outcome.
+    /// timeout and the drain [`DRAIN_TIMEOUT`]. Any failure poisons the
+    /// connection, a server exception included, because the server may close
+    /// the socket after refusing an INSERT's rows.
     async fn do_finish_insert(&mut self, limit: Option<Duration>) -> Result<()> {
         let outcome = if let Some(limit) = limit {
             let finish = async {
@@ -1092,16 +1097,16 @@ impl ConnectionActor {
                 self.read_to_end_of_stream().await
             };
             let finished = tokio::time::timeout(limit, finish).await;
-            finished.unwrap_or_else(|_| {
-                self.poisoned.store(true, Ordering::Release);
-                Err(Error::TimedOut)
-            })
+            finished.unwrap_or(Err(Error::TimedOut))
         } else {
             match self.end_rows(self.read_timeout).await {
                 Ok(()) => self.drain_to_end_of_stream().await,
                 Err(e) => Err(e),
             }
         };
+        if outcome.is_err() {
+            self.poisoned.store(true, Ordering::Release);
+        }
         outcome.map_err(may_be_stored)
     }
 
@@ -1424,17 +1429,12 @@ impl Drop for ConnectionActor {
         // socket, because it is parked in `read_packet` and will not
         // observe the closed writer for the server's whole idle timeout.
         self.reader_task.abort();
-        if self.poisoned.load(Ordering::Acquire) {
-            tracing::warn!(
-                target: "clickhouse::tcp",
-                "connection actor dropped while poisoned"
-            );
-        } else {
-            tracing::debug!(
-                target: "clickhouse::tcp",
-                "connection actor dropped cleanly"
-            );
-        }
+        // The caller already has the error that poisoned it.
+        tracing::debug!(
+            target: "clickhouse::tcp",
+            poisoned = self.poisoned.load(Ordering::Acquire),
+            "connection actor dropped"
+        );
     }
 }
 
@@ -2435,7 +2435,7 @@ mod tests {
         let _server = server_task.await.unwrap();
     }
 
-    /// A rejected INSERT leaves the socket in a known state, so the
+    /// An INSERT refused before its schema block has sent no rows, so the
     /// actor stays in Idle and the connection stays poolable.
     #[tokio::test]
     async fn begin_insert_exception_leaves_actor_idle_and_alive() {
@@ -2930,25 +2930,29 @@ mod tests {
         );
     }
 
-    /// A rejection queued before the INSERT's end leaves its rows without a
-    /// terminator, and the server would read the next borrower's query as more
-    /// rows. So the connection lives on only where the terminator went out.
+    /// The server may close the socket after refusing an INSERT's rows, so the
+    /// connection is poisoned whether the refusal is queued before the rows end
+    /// or answers their terminator, with a limit on the finish or without.
     #[tokio::test]
-    async fn a_connection_outlives_a_rejection_only_with_its_rows_ended() {
-        use tokio::io::AsyncReadExt;
-
-        for queued_first in [true, false] {
+    async fn a_refused_insert_poisons_its_connection() {
+        for (queued_first, limit) in [
+            (true, None),
+            (false, None),
+            (true, Some(Duration::from_secs(5))),
+            (false, Some(Duration::from_secs(5))),
+        ] {
             let (handle, mut server) = paired().await;
             open_insert(&handle, &mut server).await;
             let err = if queued_first {
                 write_exception(&mut server, 469, "constraint violated").await;
                 // Time for the reader to queue it, which the end then finds.
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                handle.finish_insert().await
+                handle.finish_insert_within(limit).await
             } else {
                 let finishing = handle.clone();
-                let finish = tokio::spawn(async move { finishing.finish_insert().await });
-                server.readable().await.unwrap();
+                let finish =
+                    tokio::spawn(async move { finishing.finish_insert_within(limit).await });
+                assert_ne!(drain_client_bytes(&mut server).await, [] as [u8; 0]);
                 write_exception(&mut server, 469, "constraint violated").await;
                 finish.await.unwrap()
             }
@@ -2958,12 +2962,22 @@ mod tests {
                 "{err:?}"
             );
 
-            let alive = handle.is_alive();
-            drop(handle);
-            let mut terminator = Vec::new();
-            let _ = server.read_to_end(&mut terminator).await;
-            assert_eq!(alive, !terminator.is_empty(), "queued {queued_first}");
+            assert!(!handle.is_alive(), "queued {queued_first}, {limit:?}");
         }
+    }
+
+    /// A caller that gives up on the finish never hears the outcome, so the
+    /// connection doesn't go back to the pool.
+    #[tokio::test]
+    async fn an_abandoned_finish_poisons_its_connection() {
+        let (handle, mut server) = paired().await;
+        open_insert(&handle, &mut server).await;
+
+        let given_up =
+            tokio::time::timeout(Duration::from_millis(100), handle.finish_insert()).await;
+
+        assert!(given_up.is_err(), "the server never answered");
+        assert!(!handle.is_alive());
     }
 
     /// A write that breaks waits a moment for the server's reason, and no

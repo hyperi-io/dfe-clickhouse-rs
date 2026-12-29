@@ -140,9 +140,9 @@ pub async fn execute_stream_via_pool(
 
 /// Poison `conn` unless the server merely rejected the statement.
 ///
-/// A server Exception leaves the socket in a known-good state -- the
-/// actor keeps the connection and the next caller can reuse it -- so
-/// poisoning on one throws away a healthy connection per failed query.
+/// A rejected query, or an INSERT rejected before its schema block, leaves
+/// the socket usable. A failed finish is not one of these: the actor poisons
+/// on it.
 fn poison_unless_server_rejected(conn: &ConnectionHandle, e: &Error) {
     if !matches!(e, Error::ServerException { .. }) {
         conn.poison();
@@ -201,8 +201,9 @@ impl TcpInsertSession {
             .await
     }
 
-    /// Terminate the INSERT session and return the connection to the
-    /// pool. Drains response packets to EndOfStream.
+    /// Terminate the INSERT session and drain response packets to
+    /// EndOfStream. The connection goes back to the pool when the server
+    /// took the rows, and closes on any error.
     ///
     /// # Errors
     ///
@@ -225,11 +226,8 @@ impl TcpInsertSession {
     /// with [`Error::TimedOut`].
     pub(crate) async fn finish_within(mut self, limit: Option<Duration>) -> Result<()> {
         let result = self.handle.finish_insert_within(limit).await;
-        if let Err(ref e) = result {
-            poison_unless_server_rejected(&self.handle, e);
-        }
-        // The actor is back in `Idle` whatever the outcome, so `Drop` must
-        // not poison a connection this call already settled.
+        // The actor is out of the INSERT whatever the outcome, and has
+        // poisoned the connection itself on a failure.
         self.settled = true;
         result
     }
