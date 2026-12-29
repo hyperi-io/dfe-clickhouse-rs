@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [0.1.16](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.15...v0.1.16) (2026-12-29)
+
+### Bug Fixes
+
+* **tcp:** don't reuse a connection whose INSERT failed ([60233e2](https://github.com/hyperi-io/dfe-clickhouse-rs/commit/60233e2be5da40be760b0b827f365185b2253cda))
+
 ## [0.1.15](https://github.com/hyperi-io/dfe-clickhouse-rs/compare/v0.1.14...v0.1.15) (2026-12-28)
 
 ### Bug Fixes
