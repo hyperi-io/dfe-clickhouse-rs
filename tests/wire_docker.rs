@@ -52,6 +52,9 @@ const IMAGE_TAG: &str = "26.3.21.7";
 /// [`IMAGE_TAG`] does not.
 const CLOSING_IMAGE_TAG: &str = "26.8.66.20";
 
+/// The release line of [`CLOSING_IMAGE_TAG`].
+const CLOSING_LINE: &str = "26.8.";
+
 /// Enough for the matrix, far below what an unbounded server would take.
 const CONTAINER_MEMORY_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 
@@ -596,10 +599,8 @@ const VALUE_COLUMNS: &[(&str, &str, &str, &str)] = &[
     ("e8", "Enum8('a' = 1, 'b' = -2)", "'a'", "'b'"),
 ];
 
-/// The matrix asserts the two transports agree, and since
-/// `client_protocol_version` put HTTP on this crate's own codec, both sides of
-/// that comparison run the same decoder -- so it cannot catch a value misread
-/// the same way twice.
+/// The matrix asserts the two transports agree, and both sides run this
+/// crate's decoder, so it cannot catch a value misread the same way twice.
 ///
 /// These expectations come from the SQL literal and `ClickHouse`'s own
 /// representation of it instead: days since the epoch, unscaled decimal
@@ -690,7 +691,7 @@ async fn decoded_values_match_what_the_literals_asked_for() {
     assert_eq!(got.get::<i8>("e8").unwrap(), [1, -2]);
 }
 
-/// The encoder faces the same prefix ordering as the decoder did. Rather than
+/// The encoder faces the same prefix ordering as the decoder. Rather than
 /// assert which way round it is, write the same row twice -- once by the
 /// server from SQL, once through this crate's encoder -- and require the two
 /// tables to read back identically.
@@ -2016,12 +2017,14 @@ async fn a_failed_query_leaves_the_connection_usable() {
     let _one = ONE_SERVER.acquire().await.unwrap();
     let server = server().await;
     let client = server.tcp();
-    let _ = client.fetch_columns("SELECT * FROM no_such_table").await;
-
-    let ok = client.fetch_columns("SELECT 1 AS n").await.unwrap();
-    let n = ok.get::<u8>("n").unwrap();
+    let before = client_port(&client).await.unwrap();
+    let missing = client.fetch_columns("SELECT * FROM no_such_table").await;
+    let after = client_port(&client).await.unwrap();
     server.stop().await;
-    assert_eq!(n, [1]);
+    let code = missing.err().and_then(|e| e.server_code());
+    assert_eq!(code, Some(60));
+    assert!(before.len() == 1 && before[0] > 0, "{before:?}");
+    assert_eq!(after, before, "the pool reconnected");
 }
 
 /// One column type DFE schemas declare, as the `CREATE TABLE` spells it.
@@ -2373,6 +2376,20 @@ const COERCIONS: &[Coercion] = &[
         &[r"{}", r#"{"a": 5, "b": "x"}"#],
         "concat(toString(a), '/', b)",
         &["7/d", "5/x"],
+    ),
+    lands(
+        "an explicit null beside an omitted value, on a column with a DEFAULT",
+        "a String DEFAULT 'd'",
+        &[r#"{"a": null}"#, r"{}"],
+        "a",
+        &["", "d"],
+    ),
+    lands(
+        "a key the table lacks",
+        "a UInt32",
+        &[r#"{"a": 1, "absent": "x"}"#],
+        "toString(a)",
+        &["1"],
     ),
     lands(
         "an Enum8 without a value, beside the server's default",
@@ -2785,11 +2802,7 @@ async fn a_defaulted_column_is_kept_or_defaulted_row_by_row() {
     ];
 
     // An environment-named server's log still holds the last run's INSERTs.
-    let began = tcp
-        .fetch_columns("SELECT toUnixTimestamp64Micro(now64(6)) AS t")
-        .await
-        .and_then(|c| c.get::<i64>("t"))
-        .unwrap()[0];
+    let began = server_now(&tcp).await;
     let clients: Vec<_> = over_http
         .into_iter()
         .chain([("tcp", tcp.clone())])
@@ -3211,6 +3224,8 @@ async fn both_transports_group_a_batch_the_same_way() {
         .await
         .unwrap();
 
+    // An environment-named server's log still holds the last run's INSERTs.
+    let began = server_now(&tcp).await;
     let mut failures = Vec::new();
     for (case, rows, inserts) in batches {
         for (name, client) in [("http", &http), ("tcp", &tcp)] {
@@ -3267,6 +3282,7 @@ async fn both_transports_group_a_batch_the_same_way() {
                 .fetch_columns(&format!(
                     "SELECT uniqExact(query_id) AS c FROM system.query_log \
                      WHERE type = 'QueryFinish' AND query_kind = 'Insert' \
+                     AND query_start_time_microseconds >= fromUnixTimestamp64Micro({began}) \
                      AND has(tables, 'wire.{table}')"
                 ))
                 .await
@@ -3344,6 +3360,43 @@ async fn a_rejected_insert_leaves_nothing_for_the_next_query_to_trip_on() {
     }
 }
 
+/// The server's clock, in microseconds.
+async fn server_now(client: &UnifiedClient) -> i64 {
+    client
+        .fetch_columns("SELECT toUnixTimestamp64Micro(now64(6)) AS t")
+        .await
+        .and_then(|c| c.get::<i64>("t"))
+        .unwrap()[0]
+}
+
+/// The client's port, which tells the connections of `client` apart.
+async fn client_port(client: &UnifiedClient) -> Result<Vec<u16>, dfe_clickhouse::Error> {
+    let own = "SELECT port FROM system.processes WHERE query_id = queryID()";
+    client.fetch_columns(own).await?.get::<u16>("port")
+}
+
+/// The server the environment names if it is of the closing release's line,
+/// else a container, or `None` where there is no runtime to start one.
+async fn closing_server() -> Option<Server> {
+    if env_port("DFE_CH_WIRE_NATIVE_PORT").is_some() {
+        let named = server().await;
+        let version = named.tcp().fetch_columns("SELECT version() AS v").await;
+        let version = version.and_then(|c| c.get::<String>("v")).unwrap();
+        if version[0].starts_with(CLOSING_LINE) {
+            return Some(named);
+        }
+    }
+    if !docker_endpoint_exists() {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runs the wire suite: no Docker endpoint and no named server of that line"
+        );
+        eprintln!("skipped: no Docker endpoint -- start dockerd or set DOCKER_HOST");
+        return None;
+    }
+    Some(start_server(CLOSING_IMAGE_TAG).await)
+}
+
 /// The pool never hands a refused INSERT's connection, which the server is
 /// closing, to the next query.
 #[tokio::test]
@@ -3355,7 +3408,9 @@ async fn a_refused_insert_s_connection_is_not_handed_out_again() {
 
     require_docker!();
     let _one = ONE_SERVER.acquire().await.unwrap();
-    let server = start_server(CLOSING_IMAGE_TAG).await;
+    let Some(server) = closing_server().await else {
+        return;
+    };
     let tcp = UnifiedClient::Tcp(
         TcpClient::new(format!("{}:{}", server.host, server.native_port)).with_pool_size(1),
     );
@@ -3383,23 +3438,38 @@ async fn a_refused_insert_s_connection_is_not_handed_out_again() {
             .fetch_columns("SELECT count() AS c FROM wire.refused")
             .await
             .and_then(|c| c.get::<u64>("c"));
-        if refused
+        if !matches!(&refused, Err(e) if e.server_code() == Some(117) && !e.is_retriable()) {
+            failed.push(format!("round {round}: insert: {refused:?}"));
+        }
+        if !matches!(next.as_deref(), Ok([0])) {
+            failed.push(format!("round {round}: select: {next:?}"));
+        }
+        // Values in the query text leave the server nothing more to read, so it
+        // keeps the connection and so does the pool.
+        let before = client_port(&tcp).await;
+        let inline = tcp
+            .execute(r#"INSERT INTO wire.refused VALUES ('{"a.b": 1, "a": {"b": 2}}')"#)
+            .await;
+        if inline
             .as_ref()
             .err()
             .and_then(dfe_clickhouse::Error::server_code)
             != Some(117)
         {
-            failed.push(format!("round {round}: insert: {refused:?}"));
+            failed.push(format!("round {round}: inline insert: {inline:?}"));
         }
-        if !matches!(next.as_deref(), Ok([0])) {
-            failed.push(format!("round {round}: select: {next:?}"));
+        let after = client_port(&tcp).await;
+        if !matches!((&before, &after), (Ok(b), Ok(a)) if a == b && b.len() == 1) {
+            failed.push(format!(
+                "round {round}: connection {before:?}, then {after:?}"
+            ));
         }
     }
 
     server.stop().await;
     assert!(
         failed.is_empty(),
-        "{} of {ROUNDS} rounds failed, first: {:?}",
+        "{} checks failed in {ROUNDS} rounds, first: {:?}",
         failed.len(),
         &failed[..failed.len().min(5)]
     );
@@ -3623,6 +3693,53 @@ async fn rows_of_only_defaults_land_as_the_defaults_over_http() {
 
     server.stop().await;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The README shows `examples/quickstart.rs` and its output, and both hold.
+#[tokio::test]
+async fn the_quickstart_is_the_readme_s_and_prints_what_it_shows() {
+    let readme = include_str!("../README.md");
+    let fenced = |open: &str| {
+        let (_, rest) = readme.split_once(open).expect("the README has the block");
+        rest.split_once("```\n").expect("the block closes").0
+    };
+    let source = include_str!("../examples/quickstart.rs");
+    let program = &source[source.find("\nuse ").expect("the example imports") + 1..];
+    assert_eq!(fenced("```rust,ignore\n"), program);
+    let (_, added) = readme
+        .split_once("cargo add dfe-clickhouse --features ")
+        .expect("the README adds the crate");
+    let features = added.split_whitespace().next().expect("it names features");
+
+    require_docker!();
+    let _one = ONE_SERVER.acquire().await.unwrap();
+    let server = server().await;
+    // Through cargo, which alone knows where it puts an example.
+    let run = tokio::process::Command::new(env!("CARGO"))
+        .args([
+            "run",
+            "--quiet",
+            "--features",
+            features,
+            "--example",
+            "quickstart",
+        ])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .env(
+            "CLICKHOUSE_ADDR",
+            format!("{}:{}", server.host, server.native_port),
+        )
+        .output()
+        .await
+        .expect("cargo runs");
+    server.stop().await;
+
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), fenced("```text\n"));
 }
 
 /// A failover list must verify each endpoint against its own host. The

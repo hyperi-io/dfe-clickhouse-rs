@@ -14,15 +14,18 @@
 //!
 //! # Recycle semantics
 //!
-//! [`ConnectionHandle::is_alive`] checks the poisoned flag and whether a
-//! clone closed the connection. It does not probe the socket. The actor's
-//! reader sub-task poisons on any I/O failure and the writer arms poison on
-//! any send failure, so a torn connection is flagged before its channel ever
-//! closes.
+//! [`ConnectionHandle::is_alive`] checks the poisoned and abandoned flags and
+//! whether a clone closed the connection, without probing the socket. Any I/O
+//! or send failure poisons, so a torn connection is flagged before its channel
+//! closes. A live one then answers once what its last borrower started is
+//! over, and one left inside an INSERT is refused.
+//!
+//! A connection whose cursor is still reading is dropped from the pool, not
+//! closed: the cursor holds it open until the stream ends.
 //!
 //! Refusing a connection shuts its actor down and waits, so the socket
-//! and the reader sub-task are gone before the slot refills. That wait
-//! is what `recycle_timeout` bounds.
+//! and the reader sub-task are gone before the slot refills.
+//! `recycle_timeout` bounds both waits.
 //!
 //! Timeout configuration requires deadpool's `Runtime` to be set, which
 //! is why [`build_pool`] threads `Runtime::Tokio1` through.
@@ -63,9 +66,9 @@ pub(crate) const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(30);
 /// 10s is conservative head-room against transient packet loss.
 pub(crate) const DEFAULT_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Default upper bound on the recycle check. The liveness test is a
-/// single atomic load, but refusing a connection also awaits its actor
-/// shutdown, so this bounds a writer close against an unresponsive peer.
+/// Default upper bound on the recycle check, which waits for the server to
+/// answer the Cancel of a dropped statement, or for a refused connection to
+/// close. A connection that takes longer is closed.
 pub(crate) const DEFAULT_RECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default I/O deadline, matching the server's own `send_timeout` and
@@ -78,10 +81,9 @@ pub(crate) const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(300);
 /// `create` opens a fresh socket via
 /// [`crate::tcp::connect::open_handshaken`], drives the handshake,
 /// then spawns the connection actor and returns its cheap-clone
-/// handle. `recycle` returns `Ok(())` when the handle is alive and
-/// drops it otherwise via [`RecycleError::Message`]; deadpool then
-/// calls `create` again for the next caller so the pool slot
-/// refills.
+/// handle. `recycle` refuses a dead, over-age or mid-statement connection,
+/// and one a cursor still reads, through [`RecycleError::Message`], and
+/// `create` refills the slot.
 #[non_exhaustive]
 pub struct TcpConnectionManager {
     /// Candidate server addresses as the caller supplied them.
@@ -331,9 +333,18 @@ impl managed::Manager for TcpConnectionManager {
     }
 
     async fn recycle(&self, obj: &mut ConnectionHandle, metrics: &Metrics) -> RecycleResult<Error> {
+        if obj.has_open_cursor() {
+            return Err(RecycleError::message("a cursor is still reading from it"));
+        }
         // deadpool tracks the creation time in `Metrics`, so the handle
         // carries no timestamp of its own.
-        match recycle_refusal(self.max_lifetime, metrics.created.elapsed(), obj.is_alive()) {
+        let mut refusal =
+            recycle_refusal(self.max_lifetime, metrics.created.elapsed(), obj.is_alive());
+        // The last borrower may have left a statement running or an INSERT open.
+        if refusal.is_none() && !obj.settle().await {
+            refusal = Some("connection left mid-statement");
+        }
+        match refusal {
             Some(reason) => {
                 close_refused(obj).await;
                 Err(RecycleError::message(reason))
@@ -344,10 +355,6 @@ impl managed::Manager for TcpConnectionManager {
 }
 
 /// Why a recycled connection is refused, or `None` to reuse it.
-///
-/// Pure, and the pool tests' mock manager calls this same function, so a
-/// decision changed here changes what those tests observe -- a mock with its
-/// own copy of the rule would keep passing while production drifted.
 fn recycle_refusal(
     max_lifetime: Option<Duration>,
     created_elapsed: Duration,
@@ -410,8 +417,10 @@ pub struct PoolConfig {
     /// with [`Error::Connect`], or indefinitely under `None`. The load carries
     /// on, and the next connection waits for it rather than starting another.
     pub create_timeout: Option<Duration>,
-    /// How long `Manager::recycle` may take before deadpool aborts
-    /// it. `None` waits indefinitely.
+    /// How long `Manager::recycle` may take before deadpool aborts it and the
+    /// connection closes. `None` waits indefinitely. A clone of a pooled handle
+    /// must not outlive the pooled object, except inside a cursor, because the
+    /// recycle waits on the clone's work and can close the connection under it.
     pub recycle_timeout: Option<Duration>,
     /// Maximum age of a pooled connection. On `recycle`, a connection
     /// older than this is dropped (and a fresh one created on the next
@@ -558,28 +567,24 @@ pub fn build_pool(
 
 #[cfg(test)]
 mod tests {
-    //! A mock `Manager` hands out `ConnectionHandle`s built over
-    //! loopback `TcpStream`s, so deadpool's recycle protocol is
-    //! exercised against the real `is_alive` / `poison` contract with no
+    //! A mock `Manager` hands out `ConnectionHandle`s built over loopback
+    //! `TcpStream`s and recycles them through the real manager, with no
     //! ClickHouse server involved.
     use super::*;
     use crate::tcp::connection_actor::ConnectionActor;
     use crate::tcp::protocol::{DBMS_TCP_PROTOCOL_VERSION, ServerHello};
     use crate::tcp::transport::MaybeTlsStream;
+    use tokio::io::AsyncReadExt;
     use tokio::net::{TcpListener, TcpStream};
 
-    /// Spin up a loopback `TcpStream` and wrap it in a
-    /// `ConnectionHandle`. Each call binds an ephemeral port; the
-    /// server-side `TcpStream` is dropped immediately so the
-    /// connection is half-closed -- the handle still works for
-    /// `is_alive` / `poison` semantics, which is all the pool tests
-    /// need.
-    async fn fabricate_handle() -> ConnectionHandle {
+    /// A `ConnectionHandle` over a loopback `TcpStream`, with the server's end,
+    /// which a caller holds to keep the connection open.
+    async fn fabricate_handle() -> (ConnectionHandle, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let connect_fut = TcpStream::connect(addr);
         let accept_fut = async { listener.accept().await.unwrap().0 };
-        let (client, _server) = tokio::join!(connect_fut, accept_fut);
+        let (client, server) = tokio::join!(connect_fut, accept_fut);
         let client = client.unwrap();
         let _ = client.set_nodelay(true);
         let stream = MaybeTlsStream::Plain(client);
@@ -590,23 +595,23 @@ mod tests {
             timezone: None,
             display_name: None,
         };
-        ConnectionActor::spawn(stream, hello)
+        (ConnectionActor::spawn(stream, hello), server)
     }
 
-    /// Mock manager: each `create` returns a freshly fabricated
-    /// handle and bumps a counter so the test can assert how many
-    /// distinct handles the pool has produced. `recycle` delegates to the
-    /// production [`recycle_refusal`], so these tests cover it.
+    /// Counts and keeps what `create` makes, and leaves `recycle` to the real
+    /// manager.
     struct TestManager {
         creates: Arc<AtomicUsize>,
-        max_lifetime: Option<Duration>,
+        servers: std::sync::Mutex<Vec<TcpStream>>,
+        real: TcpConnectionManager,
     }
 
     impl TestManager {
         fn new() -> Self {
             Self {
                 creates: Arc::new(AtomicUsize::new(0)),
-                max_lifetime: None,
+                servers: std::sync::Mutex::default(),
+                real: manager_over(Vec::new()),
             }
         }
     }
@@ -617,23 +622,17 @@ mod tests {
 
         async fn create(&self) -> Result<ConnectionHandle> {
             self.creates.fetch_add(1, Ordering::AcqRel);
-            Ok(fabricate_handle().await)
+            let (handle, server) = fabricate_handle().await;
+            self.servers.lock().unwrap().push(server);
+            Ok(handle)
         }
 
-        fn recycle(
+        async fn recycle(
             &self,
             obj: &mut ConnectionHandle,
             metrics: &Metrics,
-        ) -> impl std::future::Future<Output = RecycleResult<Error>> {
-            // The production decision itself, not a copy of it. Only the
-            // actor shutdown is skipped: a fabricated handle has no actor.
-            std::future::ready(
-                match recycle_refusal(self.max_lifetime, metrics.created.elapsed(), obj.is_alive())
-                {
-                    Some(reason) => Err(RecycleError::message(reason)),
-                    None => Ok(()),
-                },
-            )
+        ) -> RecycleResult<Error> {
+            self.real.recycle(obj, metrics).await
         }
     }
 
@@ -693,6 +692,37 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_recycle_that_times_out_closes_a_connection_a_clone_holds() {
+        let cfg = PoolConfig {
+            recycle_timeout: Some(Duration::from_millis(100)),
+            ..PoolConfig::default()
+        };
+        let mgr = TestManager::new();
+        let pool = build_test_pool(mgr, cfg);
+
+        let first = pool.get().await.expect("acquire");
+        let clone = ConnectionHandle::clone(&first);
+        let mut server = pool.manager().servers.lock().unwrap().pop().unwrap();
+        // The server never answers, so the recycle waits behind this statement.
+        let running = tokio::spawn(async move {
+            let sql = "SELECT 1".to_string();
+            clone
+                .execute_query(String::new(), sql, Vec::new(), Vec::new())
+                .await
+        });
+        let mut sent = [0; 1024];
+        assert_ne!(server.read(&mut sent).await.unwrap(), 0);
+        drop(first);
+        let _second = pool.get().await.expect("acquire again");
+
+        let closed = async { while server.read(&mut sent).await.is_ok_and(|n| n > 0) {} };
+        tokio::time::timeout(Duration::from_secs(5), closed)
+            .await
+            .expect("the socket closes");
+        assert!(running.await.unwrap().is_err());
+    }
+
     /// A connection older than `max_lifetime` must be dropped on the
     /// next acquire rather than reused, even though it is still alive.
     /// Mirrors go's `ConnMaxLifetime` / `database/sql` lifetime cap and
@@ -701,20 +731,15 @@ mod tests {
     /// per-handle timestamp is needed.
     #[tokio::test]
     async fn pool_recycle_drops_aged_connection() {
-        let creates = Arc::new(AtomicUsize::new(0));
-        let mgr = TestManager {
-            creates: Arc::clone(&creates),
-            max_lifetime: Some(Duration::from_millis(10)),
-        };
+        let mut mgr = TestManager::new();
+        mgr.real.max_lifetime = Some(Duration::ZERO);
+        let creates = Arc::clone(&mgr.creates);
         let pool = build_test_pool(mgr, PoolConfig::default());
 
         let first = pool.get().await.expect("acquire");
         assert_eq!(creates.load(Ordering::Acquire), 1);
         assert!(first.is_alive(), "fresh handle is alive");
         drop(first);
-
-        // Let the connection age past max_lifetime before re-acquiring.
-        tokio::time::sleep(Duration::from_millis(30)).await;
 
         let _second = pool.get().await.expect("acquire again");
         assert_eq!(
@@ -762,47 +787,26 @@ mod tests {
         }
     }
 
-    /// `max_size` must cap concurrent acquires: once `max_size`
-    /// handles are checked out, a further acquire blocks until one
-    /// is returned. Verify by issuing N+1 acquires under a tight
-    /// max_size and checking the last one only completes after a
-    /// drop.
+    /// With `max_size` handles out, a further acquire waits for a slot, and one
+    /// coming back is enough for it.
     #[tokio::test]
     async fn pool_max_size_blocks_excess_acquires() {
         let cfg = PoolConfig {
             max_size: 2,
-            // Disable wait_timeout for this test -- we want the third
-            // acquire to block, not error.
-            acquire_timeout: None,
             ..PoolConfig::default()
         };
-        let mgr = TestManager::new();
-        let pool = build_test_pool(mgr, cfg);
-
+        let pool = build_test_pool(TestManager::new(), cfg);
         let a = pool.get().await.expect("a");
-        let b = pool.get().await.expect("b");
+        let _b = pool.get().await.expect("b");
+        // Fails where the caller would have to wait.
+        let no_wait = managed::Timeouts::wait_millis(0);
 
-        // Third acquire must not complete while a + b are held.
-        let pool_clone = pool.clone();
-        let third = tokio::spawn(async move { pool_clone.get().await.is_ok() });
-
-        // Give the third acquire a moment to run; it should still be
-        // pending because both slots are taken.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !third.is_finished(),
-            "third acquire should block while pool is saturated"
-        );
-
-        // Releasing one slot unblocks the third acquire.
+        assert!(matches!(
+            pool.timeout_get(&no_wait).await,
+            Err(managed::PoolError::Timeout(managed::TimeoutType::Wait))
+        ));
         drop(a);
-        let acquired = tokio::time::timeout(Duration::from_secs(2), third)
-            .await
-            .expect("third acquire should unblock once a slot is freed")
-            .expect("join");
-        assert!(acquired, "third acquire should succeed after a drop");
-
-        drop(b);
+        assert!(pool.timeout_get(&no_wait).await.is_ok(), "a slot is free");
     }
 
     /// A `create` that never completes must surface through the pool's
@@ -867,23 +871,15 @@ mod tests {
         // Hold the only slot.
         let _held = pool.get().await.expect("first acquire");
 
-        // The second acquire must return Err within a generous bound;
-        // 200 ms gives plenty of headroom over the 10 ms timeout to
-        // avoid flakiness on a loaded CI runner while still proving
-        // the call does not hang.
-        let start = tokio::time::Instant::now();
-        let result = tokio::time::timeout(Duration::from_millis(200), pool.get()).await;
-        let elapsed = start.elapsed();
-        let Ok(acquired) = result else {
-            panic!("acquire hung past the wait_timeout bound")
-        };
-        let Err(_refused) = acquired else {
-            panic!("acquire should not have succeeded with one held slot")
-        };
-        assert!(
-            elapsed < Duration::from_millis(200),
-            "acquire should have errored quickly, took {elapsed:?}"
-        );
+        // The clock then jumps to whichever timeout is due first.
+        tokio::time::pause();
+        let acquired = tokio::time::timeout(Duration::from_secs(5), pool.get())
+            .await
+            .expect("the acquire gives up by itself");
+        assert!(matches!(
+            acquired,
+            Err(managed::PoolError::Timeout(managed::TimeoutType::Wait))
+        ));
     }
 
     // ---- Endpoint rotation + connect-failover -------------------------

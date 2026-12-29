@@ -6,15 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-// The README's example needs both features to compile.
-#![cfg_attr(
-    all(feature = "dynamic", feature = "unified"),
-    doc = include_str!("../README.md")
-)]
-#![cfg_attr(
-    not(all(feature = "dynamic", feature = "unified")),
-    doc = "The native TCP protocol and JSON-row inserts for the official ClickHouse client."
-)]
+#![doc = include_str!("../README.md")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // The crate docs are the README, whose prose names products, not code items;
 // modules re-enable the lint where the names really are Rust or wire types.

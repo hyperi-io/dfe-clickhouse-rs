@@ -88,14 +88,18 @@ fn the_crate_constructs_its_own_entry_points() {
 /// task at a time.
 #[test]
 fn public_types_are_send_and_sync() {
-    use static_assertions::assert_impl_all;
+    fn shared<T: Send + Sync>() {}
+    #[cfg(any(feature = "unified", feature = "dynamic", feature = "ext"))]
+    fn cloned<T: Send + Sync + Clone>() {}
+    #[cfg(feature = "dynamic")]
+    fn sent<T: Send>() {}
 
-    assert_impl_all!(dfe_clickhouse::Error: Send, Sync);
+    shared::<dfe_clickhouse::Error>();
 
     #[cfg(feature = "unified")]
     {
-        assert_impl_all!(dfe_clickhouse::UnifiedClient: Send, Sync, Clone);
-        assert_impl_all!(dfe_clickhouse::Columns: Send, Sync, Clone);
+        cloned::<dfe_clickhouse::UnifiedClient>();
+        cloned::<dfe_clickhouse::Columns>();
     }
 
     #[cfg(feature = "dynamic")]
@@ -103,12 +107,12 @@ fn public_types_are_send_and_sync() {
         use dfe_clickhouse::dynamic::{
             DynamicError, DynamicInsert, DynamicSchema, DynamicSchemaCache,
         };
-        assert_impl_all!(DynamicSchema: Send, Sync, Clone);
-        assert_impl_all!(DynamicSchemaCache: Send, Sync);
-        assert_impl_all!(DynamicError: Send, Sync);
-        assert_impl_all!(DynamicInsert: Send);
+        cloned::<DynamicSchema>();
+        shared::<DynamicSchemaCache>();
+        shared::<DynamicError>();
+        sent::<DynamicInsert>();
     }
 
     #[cfg(feature = "ext")]
-    assert_impl_all!(dfe_clickhouse::ServerException: Send, Sync, Clone);
+    cloned::<dfe_clickhouse::ServerException>();
 }

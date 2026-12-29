@@ -59,8 +59,11 @@ fn json_as_string_is_on_by_default_and_can_be_turned_off() {
 /// detail.
 #[test]
 fn handles_carry_the_thread_bounds_callers_rely_on() {
-    static_assertions::assert_impl_all!(TcpClient: Send, Sync, Clone);
-    static_assertions::assert_impl_all!(ConnectionHandle: Send, Sync);
-    static_assertions::assert_impl_all!(TcpRawCursor: Send);
-    static_assertions::assert_impl_all!(TcpInsertSession: Send);
+    fn sent<T: Send>() {}
+    fn shared<T: Send + Sync>() {}
+    fn cloned<T: Send + Sync + Clone>() {}
+    cloned::<TcpClient>();
+    shared::<ConnectionHandle>();
+    sent::<TcpRawCursor>();
+    sent::<TcpInsertSession>();
 }

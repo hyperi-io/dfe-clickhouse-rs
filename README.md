@@ -30,9 +30,9 @@ cargo add serde_json
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-With ClickHouse 25.3 or later on `localhost:9000`, where this replaces a table called `quickstart_events`:
+This program needs ClickHouse 25.3 or later on `localhost:9000`, or wherever `CLICKHOUSE_ADDR` names. It logs in as `default` with no password (add `.with_password(..)` for one) and replaces any table called `quickstart_events`.
 
-```rust,no_run
+```rust,ignore
 use std::time::Duration;
 
 use dfe_clickhouse::dynamic::DynamicSchemaCache;
@@ -40,7 +40,8 @@ use dfe_clickhouse::{TcpClient, UnifiedClient};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = UnifiedClient::Tcp(TcpClient::new("localhost:9000"));
+    let server = std::env::var("CLICKHOUSE_ADDR").unwrap_or_else(|_| "localhost:9000".into());
+    let client = UnifiedClient::Tcp(TcpClient::new(server));
     client
         .execute(
             "CREATE OR REPLACE TABLE quickstart_events
@@ -56,9 +57,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     for line in [
         r#"{"id": 1, "at": "2026-01-01T09:00:00Z", "tags": ["web"], "doc": {"user": {"name": "kim"}}}"#,
-        r#"{"id": 2, "at": 1767258060, "tags": [], "doc": {"status": 404}}"#,
+        r#"{"id": 2, "at": 1767258060, "tags": [], "doc": {"state": "open"}}"#,
     ] {
-        insert.write_map(&serde_json::from_str(line)?).await?;
+        let row: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line)?;
+        insert.write_map(&row).await?;
     }
     println!("inserted {} rows", insert.end().await?);
 
@@ -77,10 +79,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```text
 inserted 2 rows
 1 2026-01-01 09:00:00 {"user":{"name":"kim"}}
-2 2026-01-01 09:01:00 {"status":404}
+2 2026-01-01 09:01:00 {"state":"open"}
 ```
 
-To send the same rows over HTTP, `cargo add clickhouse@0.15` (the version this crate builds on) and make the client with `UnifiedClient::Http(clickhouse::Client::default().with_url("http://localhost:8123"))`.
+To send the same rows over HTTP, add `clickhouse` at the version [this crate's `Cargo.toml`](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/Cargo.toml) names and make the client with `UnifiedClient::Http(clickhouse::Client::default().with_url("http://localhost:8123"))`.
 
 No server handy? This starts a throwaway one:
 
@@ -90,7 +92,7 @@ docker run --rm -p 127.0.0.1:9000:9000 -p 127.0.0.1:8123:8123 -e CLICKHOUSE_SKIP
 
 ## Native or HTTP
 
-On one machine native loaded 100,000 rows in 21% less time than HTTP, with 22% less CPU on the server and more on the client. It doesn't compress yet and sends 5 times the bytes of HTTP with LZ4, so HTTP suits a slow or metered link. The [figures and how we ran them](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/insert-formats.md#native-against-http-rowbinary) are in the docs.
+On one machine native loaded 100,000 rows in about a fifth less time and server CPU than HTTP but used more client CPU. It doesn't [compress](https://github.com/hyperi-io/dfe-clickhouse-rs/issues/33) and sends about 5 times the bytes of HTTP with LZ4. Pick HTTP for a slow or metered link. See the [figures and how we ran them](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/insert-formats.md#native-against-http-rowbinary).
 
 ## Features
 
@@ -100,17 +102,17 @@ On one machine native loaded 100,000 rows in 21% less time than HTTP, with 22% l
 | `lz4` | LZ4 over HTTP (on by default) |
 | `zstd` | Zstd over HTTP |
 | `tcp` | The native client |
-| `tls` | TLS for the native client |
+| `tls` | TLS for the native client (implies `tcp`) |
 | `dynamic` | Inserts without a struct |
-| `unified` | One client for both transports |
+| `unified` | One client for both transports (implies `tcp`) |
 | `full` | All of the above |
 
 The two defaults add no dependency to the ones `clickhouse` brings.
 
 ## Docs and help
 
-The API reference is on [docs.rs](https://docs.rs/dfe-clickhouse), and the [docs folder](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/README.md) has the design. Check your column types against [type support](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/type-support.md) before you start, because JSON inserts reject a few.
+See the [API reference](https://docs.rs/dfe-clickhouse) and the [design docs](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/README.md).
 
-Ask a question or report a bug in a [new issue](https://github.com/hyperi-io/dfe-clickhouse-rs/issues). [CONTRIBUTING](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/CONTRIBUTING.md) covers building and testing the crate.
+Ask a question or report a bug in the [issues](https://github.com/hyperi-io/dfe-clickhouse-rs/issues). To build and test the crate, read [CONTRIBUTING](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/CONTRIBUTING.md).
 
 Licensed under [Apache-2.0](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/LICENSE). Third-party attributions are in [NOTICE](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/NOTICE).

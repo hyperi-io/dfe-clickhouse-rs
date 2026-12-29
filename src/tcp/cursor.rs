@@ -14,11 +14,11 @@
 //! itself, then releases the pool slot the cursor was holding.
 
 use deadpool::managed::Object;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::Result;
 use crate::native::decode::DecodedBlock;
-use crate::tcp::connection_actor::cut_off;
+use crate::tcp::connection_actor::{ConnectionHandle, cut_off};
 use crate::tcp::pool::TcpConnectionManager;
 use crate::tcp::reader::ServerPacket;
 
@@ -33,6 +33,10 @@ use crate::tcp::reader::ServerPacket;
 #[non_exhaustive]
 pub struct TcpRawCursor {
     rx: mpsc::Receiver<Result<ServerPacket>>,
+    /// Keeps the connection open and marked as streaming until the stream
+    /// ends. Declared before `pool_slot`, so the mark is gone when the pool
+    /// has the connection back.
+    connection: Option<(ConnectionHandle, watch::Receiver<()>)>,
     /// The pool slot stays checked out for the life of the cursor, so the
     /// connection streaming these blocks cannot be handed to another
     /// caller mid-stream.
@@ -56,10 +60,20 @@ impl TcpRawCursor {
     pub(crate) fn from_receiver(rx: mpsc::Receiver<Result<ServerPacket>>) -> Self {
         Self {
             rx,
+            connection: None,
             pool_slot: None,
             done: false,
             saw_eos: false,
         }
+    }
+
+    /// Hold `connection` open, marked by `reading`, until the stream ends.
+    pub(crate) fn hold_connection(
+        &mut self,
+        connection: ConnectionHandle,
+        reading: watch::Receiver<()>,
+    ) {
+        self.connection = Some((connection, reading));
     }
 
     /// Hold `slot` until the cursor drops. The dispatch helper calls this
@@ -68,6 +82,11 @@ impl TcpRawCursor {
     /// streaming.
     pub(crate) fn hold_pool_slot(&mut self, slot: Object<TcpConnectionManager>) {
         self.pool_slot = Some(slot);
+    }
+
+    fn end(&mut self) {
+        self.done = true;
+        self.connection = None;
     }
 
     /// Pull the next [`DecodedBlock`] off the stream. Returns:
@@ -92,19 +111,19 @@ impl TcpRawCursor {
         loop {
             match self.rx.recv().await {
                 None => {
-                    self.done = true;
+                    self.end();
                     if self.saw_eos {
                         return Ok(None);
                     }
                     return Err(cut_off("tcp: connection actor exited before EndOfStream"));
                 }
                 Some(Err(e)) => {
-                    self.done = true;
+                    self.end();
                     return Err(e);
                 }
                 Some(Ok(ServerPacket::EndOfStream)) => {
                     self.saw_eos = true;
-                    self.done = true;
+                    self.end();
                     return Ok(None);
                 }
                 Some(Ok(ServerPacket::DataBlock(block))) => {
@@ -138,10 +157,6 @@ mod tests {
     use crate::error::Error;
     use crate::native::decode::DecodedColumn;
     use crate::tcp::reader::ServerPacket;
-
-    // Compile-time assertion: the cursor must be Send so callers can
-    // move it across `.await` points and pass it to spawned tasks.
-    static_assertions::assert_impl_all!(TcpRawCursor: Send);
 
     #[tokio::test]
     async fn raw_cursor_terminates_on_end_of_stream() {

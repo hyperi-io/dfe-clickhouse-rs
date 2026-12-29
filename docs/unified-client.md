@@ -1,6 +1,6 @@
 # Unified client: one entry point over two transports
 
-`UnifiedClient` runs `execute`, `ping`, `fetch_columns` and `dynamic_insert` over HTTP or native TCP, so the transport can come from your config. Typed rows and bound parameters stay on `clickhouse::Client`. The code is in `src/unified.rs`.
+`UnifiedClient` runs `execute`, `ping` and `fetch_columns` over HTTP or native TCP. The `dynamic` feature adds `dynamic_insert`. The transport can come from your config. Typed rows stay on `clickhouse::Client`. `UnifiedClient` takes no bound parameters. Bind them with `clickhouse::Client::query` over HTTP or `TcpClient::query(..).param(..)` over TCP. The code is in `src/unified.rs`.
 
 `clickhouse::Client` speaks HTTP and nothing else. A native-TCP client is a
 separate type with no shared interface, so a consumer that picks its transport
@@ -63,7 +63,7 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Reads over both transports. clickhouse::Client and ClickHouse server are external.* Up: [L3 Components -- dfe-clickhouse](architecture.md).
 
-`fetch_columns` returns column-wise `Columns` on either arm. A query `WITH TOTALS` or with `extremes` is the exception: over HTTP those rows come back among the ordinary ones, because the format doesn't mark them. The HTTP path sends `client_protocol_version`, so the server writes the revision of the Native format the TCP handshake negotiates, and decodes it with this crate's Native codec rather than upstream's reader, which rejects `JSON`, `Variant` and `Dynamic`. One codec serves both transports, which is why a `JSON` column reads the same over each.
+`fetch_columns` returns column-wise `Columns` on either arm. For a query `WITH TOTALS` or with `extremes`, `Columns::get` leaves those rows out over TCP. Over HTTP it returns them among the results, because the format doesn't mark them. The HTTP path sends `client_protocol_version` to get the revision of the Native format the TCP handshake negotiates. It decodes with this crate's Native codec because upstream's reader rejects `JSON`, `Variant` and `Dynamic`. One codec serves both transports, which is why a `JSON` column reads the same over each.
 
 `dynamic_insert` resolves the schema through whichever transport is configured and returns a `DynamicInsert` bound to it. The first write reads the schema, or takes it from the cache, so opening an insert touches no server. Encoding is RowBinaryWithNamesAndTypes for HTTP and Native columnar for TCP, sharing the encoder.
 
@@ -78,6 +78,25 @@ The schema has the table's `COMMENT` and each column's.
 
 `shape_for_type` applies the encoder's rules to one value bound for a JSONEachRow body, for the column types `needs_shaping` names: a `JSON` value, a `Point`, a lone value bound for an `Array` and zoned or over-precise date-time text. It leaves numbers as they are, so a numeric epoch and an integer too wide for its column can store differently in the two formats, as [insert-formats](insert-formats.md#where-the-encoder-and-jsoneachrow-differ) shows.
 
+## Connecting
+
+`TcpClient::new` (`tcp` feature) uses no TLS. `TcpClient::new_tls` (`tls` feature) uses TLS and trusts the system's roots and the webpki bundle.
+
+```rust,ignore
+let client = TcpClient::new_tls("ch1.example.com:9440", "ch.example.com")
+    .with_addrs(["ch1.example.com:9440", "ch2.example.com:9440"])
+    .with_user("app")
+    .with_password(password)
+    .with_database("events")
+    .with_pool_size(8);
+```
+
+The second argument of `new_tls` is the name every server's certificate has to hold. Where it is the first address's own host, each server is held to its own host name instead. `with_addrs` replaces the address `new_tls` took, so list that one again. Each new connection starts at the next address in the list and tries the others until one answers. The first address isn't preferred.
+
+The pool opens connections as operations need them, 8 at most by default (`with_pool_size`). A caller waits 30 s by default for a free one (`with_pool_acquire_timeout`). A stream you open on a connection from `pool()` stops counting once you drop the pooled object, so keep the object until the stream ends, or many such streams can pass the server's connection limit.
+
+Nothing is retried until `with_retry` sets a `RetryPolicy`. The client then replays an `execute_query` call marked `idempotent`. It retries `fetch_blocks` and `fetch_columns` only while the statement hasn't left the client. It never replays an insert or `UnifiedClient::execute`.
+
 ## When an insert fails
 
 With `clickhouse::Client` alone, in the default build, turn its error into this crate's:
@@ -87,6 +106,8 @@ if let Err(e) = insert.end().await {
     let again = dfe_clickhouse::Error::from(e).is_retriable();
 }
 ```
+
+A retry can store rows twice, because the server may have them already after a timeout or a broken connection. Retry only where a duplicate is harmless or the table [deduplicates](insert-formats.md#defaulted-columns-split-a-batch-into-inserts).
 
 For a `dynamic_insert`, test `DynamicError::is_retriable()`, not the variant:
 

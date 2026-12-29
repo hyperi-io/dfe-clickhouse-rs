@@ -124,10 +124,7 @@ pub async fn execute_stream_via_pool(
                     Ok(Ok(cursor))
                 }
                 // The connection refused the command without writing it.
-                Err(e @ Error::Transient(_)) => {
-                    conn.poison();
-                    Err(e)
-                }
+                Err(e @ Error::Transient(_)) => Err(e),
                 Err(e) => {
                     poison_unless_server_rejected(&conn, &e);
                     Ok(Err(e))
@@ -181,6 +178,9 @@ impl TcpInsertSession {
     /// payload from [`crate::native::encode_columns`]; the actor is
     /// purely a transport.
     ///
+    /// Dropping the returned future before it answers, as a timeout around it
+    /// does, makes [`Self::finish`] fail, because this block may be missing.
+    ///
     /// # Errors
     ///
     /// [`Error::Custom`] if the block is over the 512 MiB cap, which sends
@@ -203,7 +203,7 @@ impl TcpInsertSession {
 
     /// Terminate the INSERT session and drain response packets to
     /// EndOfStream. The connection goes back to the pool when the server
-    /// took the rows, and closes on any error.
+    /// took the rows, and closes on any error or when the future is dropped.
     ///
     /// # Errors
     ///
@@ -246,9 +246,8 @@ impl Drop for TcpInsertSession {
         if self.settled {
             return;
         }
-        // Nothing else moves the actor out of `InsertActive`, so an
-        // unpoisoned handle here would make every later borrower of this
-        // connection fail out-of-state for the life of the pool.
+        // Nothing else leaves `InsertActive`, so the poison refuses the
+        // connection without waiting on `settle`.
         self.handle.poison();
         tracing::warn!(
             target: "clickhouse::tcp",
@@ -319,7 +318,8 @@ mod tests {
     use crate::native::io::{ClickHouseRead, ClickHouseWrite};
     use crate::tcp::handshake::HandshakeConfig;
     use crate::tcp::mock::{
-        serve_one_handshake, write_exception, write_schema_block, write_uint64_payload_block,
+        read_to_empty_block, serve_one_handshake, write_exception, write_schema_block,
+        write_uint64_payload_block,
     };
     use crate::tcp::pool::{ConnectKindConfig, PoolConfig, build_pool};
     use crate::tcp::protocol::{ClientPacketId, ServerPacketId};
@@ -361,8 +361,7 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             serve_one_handshake(&mut sock).await;
             write_exception(&mut sock, 60, "no such table").await;
-            // Hold the socket so the connection stays usable.
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Returned open, so the connection stays usable.
             sock
         });
 
@@ -408,51 +407,181 @@ mod tests {
         );
     }
 
-    /// A session dropped without `finish()` or `abort()` leaves the actor in
-    /// `InsertActive`. Returned to the pool unpoisoned, that connection
-    /// answers every later Ping, query, insert and stream with an
-    /// out-of-state error for the life of the pool, and `max_size` leaks
-    /// brick it outright.
+    /// A statement its caller left unfinished must not reach the next borrower,
+    /// however it was left: the pool connects again.
     #[tokio::test]
-    async fn a_dropped_insert_session_does_not_wedge_the_pooled_connection() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-        let server = tokio::spawn(async move {
-            // First connection: open an INSERT and leave it open.
-            let (mut opened, _) = listener.accept().await.unwrap();
-            serve_one_handshake(&mut opened).await;
-            write_schema_block(&mut opened, &[("n", "UInt64")]).await;
+    async fn an_unfinished_statement_s_connection_is_not_handed_out() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Left {
+            SessionDropped,
+            SessionAborted,
+            FinishRefused,
+            HandleDroppedMidInsert,
+            /// The server never answers its Cancel.
+            StatementDropped,
+        }
+        let sql = "INSERT INTO t FORMAT Native";
+        for left in [
+            Left::SessionDropped,
+            Left::SessionAborted,
+            Left::FinishRefused,
+            Left::HandleDroppedMidInsert,
+            Left::StatementDropped,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let server = tokio::spawn(async move {
+                let (mut first, _) = listener.accept().await.unwrap();
+                serve_one_handshake(&mut first).await;
+                if left != Left::StatementDropped {
+                    write_schema_block(&mut first, &[("n", "UInt64")]).await;
+                }
+                if left == Left::FinishRefused {
+                    // The refusal answers the end of the rows, not the Query.
+                    read_to_empty_block(&mut first).await;
+                    read_to_empty_block(&mut first).await;
+                    write_exception(&mut first, 469, "constraint violated").await;
+                }
 
-            // Second: the pool must refuse the poisoned handle and connect
-            // again, and the fresh connection must answer a Ping.
-            let (mut fresh, _) = listener.accept().await.unwrap();
-            serve_one_handshake(&mut fresh).await;
-            assert_eq!(
-                fresh.read_var_uint().await.unwrap(),
-                ClientPacketId::Ping as u64,
-                "the reconnected client must send a Ping"
+                let (mut fresh, _) = listener.accept().await.unwrap();
+                serve_one_handshake(&mut fresh).await;
+                assert_eq!(
+                    fresh.read_var_uint().await.unwrap(),
+                    ClientPacketId::Ping as u64
+                );
+                fresh
+                    .write_var_uint(ServerPacketId::Pong as u64)
+                    .await
+                    .unwrap();
+                fresh.flush().await.unwrap();
+                (first, fresh)
+            });
+            let pool = pool_with(
+                addr,
+                PoolConfig {
+                    max_size: 1,
+                    recycle_timeout: Some(Duration::from_millis(200)),
+                    ..PoolConfig::default()
+                },
             );
-            fresh
-                .write_var_uint(ServerPacketId::Pong as u64)
+
+            let conn = pool.get().await.expect("the first connection");
+            match left {
+                Left::HandleDroppedMidInsert => {
+                    conn.begin_insert("q".into(), sql.into(), Vec::new(), Vec::new())
+                        .await
+                        .expect("the INSERT opens");
+                    drop(conn);
+                }
+                Left::StatementDropped => {
+                    let select = "INSERT INTO t SELECT sleep(3)".to_string();
+                    tokio::select! {
+                        biased;
+                        done = conn.execute_query("q".into(), select, Vec::new(), Vec::new()) => {
+                            panic!("no answer was sent: {done:?}")
+                        }
+                        () = std::future::ready(()) => {}
+                    }
+                    drop(conn);
+                }
+                _ => {
+                    let session = open_insert(conn, "q", sql, Vec::new())
+                        .await
+                        .expect("the insert session opens");
+                    match left {
+                        Left::SessionAborted => session.abort(),
+                        Left::FinishRefused => {
+                            // `settle` refuses it too, so ask the handle itself.
+                            let spent = ConnectionHandle::clone(&session.handle);
+                            session.finish().await.expect_err("a refused INSERT");
+                            assert!(!spent.is_alive(), "a refused finish poisons");
+                        }
+                        _ => drop(session),
+                    }
+                }
+            }
+
+            let next = async {
+                let conn = pool.get().await.expect("a second connection");
+                conn.ping().await
+            };
+            tokio::time::timeout(Duration::from_secs(10), next)
                 .await
+                .unwrap_or_else(|_| panic!("{left:?}: the next borrower hangs"))
+                .unwrap_or_else(|e| panic!("{left:?}: {e}"));
+            let _socks = server.await.unwrap();
+        }
+    }
+
+    /// Dropping the pooled object a cursor came from doesn't cut its stream,
+    /// and the next borrower gets a connection of its own.
+    #[tokio::test]
+    async fn a_stream_outlives_the_pooled_object_that_started_it() {
+        const SHORT: Duration = Duration::from_millis(50);
+        // The last connection is over age, which closes one with no cursor.
+        for (recycle_timeout, max_lifetime) in [
+            (Some(SHORT), None),
+            (None, None),
+            (Some(SHORT), Some(Duration::ZERO)),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let (go_on, wait) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut streaming, _) = listener.accept().await.unwrap();
+                serve_one_handshake(&mut streaming).await;
+                write_schema_block(&mut streaming, &[("n", "UInt64")]).await;
+                let (mut fresh, _) = listener.accept().await.unwrap();
+                serve_one_handshake(&mut fresh).await;
+
+                wait.await.unwrap();
+                write_uint64_payload_block(&mut streaming, &[1, 2, 3]).await;
+                streaming
+                    .write_var_uint(ServerPacketId::EndOfStream as u64)
+                    .await
+                    .unwrap();
+                streaming.flush().await.unwrap();
+                // Closed by the client once the stream is over.
+                let mut rest = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut streaming, &mut rest)
+                    .await
+                    .unwrap();
+                fresh
+            });
+            let pool = pool_with(
+                addr,
+                PoolConfig {
+                    max_size: 1,
+                    recycle_timeout,
+                    max_lifetime,
+                    ..PoolConfig::default()
+                },
+            );
+
+            let conn = pool.get().await.expect("the first connection");
+            let mut cursor = conn
+                .execute_stream_cursor("q".into(), "SELECT n".into(), Vec::new(), Vec::new())
+                .await
+                .expect("the stream opens");
+            drop(conn);
+            let next = tokio::time::timeout(Duration::from_secs(10), pool.get())
+                .await
+                .expect("the next borrower doesn't wait for the stream")
+                .expect("a second connection");
+            assert!(next.is_alive());
+            tokio::time::sleep(SHORT * 2).await;
+            go_on.send(()).unwrap();
+
+            let mut rows = 0;
+            while let Some(block) = cursor.next_block().await.expect("the stream runs on") {
+                rows += block.num_rows;
+            }
+            assert_eq!(rows, 3);
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .expect("the finished stream's connection closes")
                 .unwrap();
-            fresh.flush().await.unwrap();
-            (opened, fresh)
-        });
-
-        let pool = pool_of(addr, 1);
-        let session = insert_native_via_pool(&pool, "q", "INSERT INTO t FORMAT Native", &[])
-            .await
-            .expect("the insert session opens");
-        drop(session);
-
-        let conn = pool.get().await.expect("acquire after a dropped session");
-        conn.ping()
-            .await
-            .expect("the pool must hand out a usable connection");
-
-        drop(conn);
-        let _socks = server.await.unwrap();
+        }
     }
 
     /// A pooled connection the server closed while it sat idle is only
@@ -568,7 +697,6 @@ mod tests {
                 .await
                 .unwrap();
             sock.flush().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(500)).await;
             sock
         });
 
@@ -578,19 +706,17 @@ mod tests {
             .expect("stream opens");
 
         // The only slot is taken while the cursor lives.
-        let blocked = tokio::time::timeout(Duration::from_millis(150), pool.get()).await;
+        let no_wait = deadpool::managed::Timeouts::wait_millis(0);
         assert!(
-            blocked.is_err(),
+            pool.timeout_get(&no_wait).await.is_err(),
             "the cursor must hold its pool slot for its whole life"
         );
 
         drop(cursor);
 
         // Dropping it returns the slot.
-        let freed = tokio::time::timeout(Duration::from_secs(2), pool.get())
-            .await
-            .expect("the slot must free once the cursor drops");
-        assert!(freed.is_ok(), "re-acquire after a cursor drop");
+        let freed = pool.timeout_get(&no_wait).await;
+        assert!(freed.is_ok(), "the slot must free once the cursor drops");
 
         let _sock = server.await.unwrap();
     }

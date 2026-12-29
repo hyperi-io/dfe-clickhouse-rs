@@ -62,12 +62,10 @@ pub(crate) async fn refuse_one_handshake(sock: &mut TcpStream, code: i32, messag
 
 /// A Data packet with no table name, default block info, and no columns or
 /// rows, as the protocol spells it.
-#[cfg(feature = "dynamic")]
 const EMPTY_BLOCK: [u8; 12] = [2, 0, 1, 0, 2, 0xff, 0xff, 0xff, 0xff, 0, 0, 0];
 
 /// Read up to and including the empty block that ends a Query packet, or the
 /// rows of an INSERT. The client must send nothing after it unprompted.
-#[cfg(feature = "dynamic")]
 pub(crate) async fn read_to_empty_block(sock: &mut TcpStream) {
     use tokio::io::AsyncReadExt;
     let mut read = Vec::new();
