@@ -96,16 +96,7 @@ Adding to the default set later is non-breaking. Removing from it is not.
 
 ## Connecting
 
-```rust,ignore
-let client = TcpClient::new_tls("ch1.example.com:9440", "ch.example.com")
-    .with_addrs(["ch1.example.com:9440", "ch2.example.com:9440"])
-    .with_user("app")
-    .with_password(password)
-    .with_database("events")
-    .with_pool_size(8);
-```
-
-`new` connects without TLS. The second argument of `new_tls` is the name the server's certificate has to hold. Each new connection tries the addresses in turn. A query that's already running stays with its server and fails with it.
+Pools, more than one server, TLS and retries are on the [unified client page](unified-client.md#connecting).
 
 ## One codec and one client over both transports
 
@@ -117,14 +108,14 @@ Inserts are binary on both sides for the same reason: RowBinaryWithNamesAndTypes
 
 `src/native/` and `src/tcp/pool.rs` are marked HOT PATH in their module docs and held to a higher coverage target than the rest, because every row this crate reads or writes goes through the first and every TCP operation acquires from the second.
 
-A dispatch enum, not a trait, puts one client over both. [unified-client.md](unified-client.md#a-dispatch-enum) says what it dispatches and how a caller reaches the rest.
+A dispatch enum, not a trait, puts one client over both. See [what it dispatches and how a caller reaches the rest](unified-client.md#a-dispatch-enum).
 
 ## Test tiers
 
 Three test tiers test different things, and two of them run in CI.
 
 - The unit tests, `tests/smoke.rs` and `tests/tcp_public_surface.rs` need no server. The unit tests use loopback sockets and temporary files, and the other two run offline. CI runs them all. They show the branches, the public surface, and that the public types are `Send` and `Sync`.
-- `tests/wire_docker.rs` starts one pinned server per test, or uses the server `DFE_CH_WIRE_NATIVE_PORT` names. CI runs it. With neither a container runtime nor that variable it fails under `$CI` and skips with a message elsewhere. In the type matrix the server builds every value, so a failure there is this crate's decoder. The other tests cover dynamic inserts, retry classification, deduplication tokens and TLS.
+- `tests/wire_docker.rs` starts one pinned server per test, or uses the server `DFE_CH_WIRE_NATIVE_PORT` names. CI runs it. With neither a container runtime nor that variable the suite fails under `$CI` and skips with a message elsewhere. The closing-connection test needs a 26.8 server: the named one if it is 26.8, else one it starts. With neither it fails under `$CI` and skips elsewhere. In the type matrix the server builds every value, so a failure there is this crate's decoder. The other tests cover dynamic inserts, retry classification, deduplication tokens and TLS.
 - `tests/json_tcp_live.rs`, `tests/tcp_params_live.rs` and `tests/unified_live.rs` need a ClickHouse cluster, configured through `CLICKHOUSE_DFE_ENV_FILE`. CI doesn't run them, because every one is `#[ignore]`. They show cluster behaviour: `ON CLUSTER` DDL, Distributed reads, replica sync and transport parity.
 
 The tiers are not interchangeable. A unit test can run a decoder with fixtures that share its misreading of the spec, and it takes a server writing the bytes to catch that ([coverage](coverage.md#what-the-numbers-do-not-tell-you)).

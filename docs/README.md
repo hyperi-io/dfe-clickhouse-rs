@@ -16,4 +16,4 @@ A layer gets a page here once its reasoning outgrows a comment:
 - [type-support.md](type-support.md) -- which ClickHouse types the codec reads
   and writes.
 - [unified-client.md](unified-client.md) -- one entry point over two transports,
-  and what to do when an insert fails.
+  how to connect and what to do when an insert fails.

@@ -19,7 +19,7 @@ test:
 build:
 	hyperi-ci run build
 
-# CONTRIBUTING.md, "Run the checks locally before you push".
+# CONTRIBUTING.md, "Commands that prove a change".
 check-features:
 	cargo check --all-features
 	cargo check --no-default-features

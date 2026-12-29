@@ -2126,6 +2126,21 @@ mod tests {
         }
     }
 
+    /// The Native format cannot ask the server for every column's default.
+    #[cfg(feature = "tcp")]
+    #[tokio::test]
+    async fn a_tcp_insert_refuses_a_row_that_supplies_no_column() {
+        let columns = vec![ColumnDef::with_default_kind("a", "UInt32", "DEFAULT")];
+        let schema = Arc::new(DynamicSchema::from_columns("db.t", columns));
+        // Nothing listens here, so only the refusal gives an encoding error.
+        let mut insert = DynamicInsert::tcp(TcpClient::new("127.0.0.1:9"), "db", "t", schema);
+        let refused = insert.write_map(&Map::new()).await;
+        assert!(
+            matches!(refused, Err(DynamicError::EncodingError { .. })),
+            "{refused:?}"
+        );
+    }
+
     /// A schema mismatch drops the cached schema by default, and keeps it with
     /// [`SchemaRefresh::AtExpiry`].
     #[test]

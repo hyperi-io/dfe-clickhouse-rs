@@ -80,7 +80,7 @@ Extensions to the official ClickHouse Rust client, in a separate crate that depe
 
 | Path | Holds |
 |---|---|
-| `src/lib.rs` | crate root, the feature-gated module layers, and the README as the crate docs. crates.io shows the README too, so its links are full URLs |
+| `src/lib.rs` | crate root, module gates and the README as the crate docs |
 | `src/ext.rs` | extension traits on `clickhouse::Client`, plus the typed server-exception parser |
 | `src/native/` | the Native wire codec -- HOT PATH, every row this crate reads or writes passes through it |
 | `src/tcp/` | the TCP transport: connect, handshake, connection actor, pool, retry, protocol, reader, writer |
@@ -91,6 +91,8 @@ Extensions to the official ClickHouse Rust client, in a separate crate that depe
 | `tests/wire_docker.rs` | the type matrix against a pinned ClickHouse in Docker |
 | `tests/*_live.rs` | ignored by default -- they need a ClickHouse cluster |
 | `docs/` | the architecture, coverage, insert formats, type support and the unified client |
+
+Because crates.io shows the README, it links other files by full URL.
 
 ### Commands that prove a change
 
@@ -112,10 +114,10 @@ Three ways a passing run misleads:
 | Don't | Do | Why |
 |---|---|---|
 | Trust a unit test on a wire format | Add a row to `tests/wire_docker.rs` | A fixture written from the same wrong reading of the spec as the decoder agrees with it. A server writing the bytes doesn't (`docs/coverage.md`) |
-| Raise the advertised protocol revision on its own | Consume the fields the higher gates add, in the handshake and in Progress and ProfileInfo | `88137d3` advertised 54473 and stalled against a server until `64baef4` and `aae05d3` read the added fields |
+| Raise the advertised protocol revision on its own | Consume the fields the higher gates add, in the handshake and in Progress and ProfileInfo | A higher revision adds fields, and the connection stalls if the client leaves them unread |
 | Add `#[ignore]` to a test in `tests/wire_docker.rs` | Leave it running and let it skip when there is no container runtime | CI runs the `core` test tier, which skips ignored tests, so an ignored test in that file is one CI never runs (`tests/wire_docker.rs:16`) |
-| Assume the default feature set is linted | Run `make check-features`, and lint the sets by hand | A lint ratchet macro hid 64 warnings until `66b271f` retired it, and `d49c721` then linted the sets nobody was linting |
-| Start a container per test and leave it to the runner | Keep the suite in the `docker-server` nextest group | The wire suite leaked a ClickHouse container per run until `db68d25`. nextest gives each test a process of its own, so an in-binary semaphore cannot serialise them, and a 2 GiB server for every test at once does not fit a build host (`.config/nextest.toml`) |
+| Assume the default feature set is linted | Run `make check-features`, and lint the sets by hand | CI names a smaller set's warnings without failing on them |
+| Start a container per test and leave it to the runner | Keep the suite in the `docker-server` nextest group | nextest gives each test a process of its own, so an in-binary semaphore can't serialise them, and a 2 GiB server for every test at once does not fit a build host (`.config/nextest.toml`) |
 | Reach for `git =`, `path =` or `[patch.crates-io]` on `clickhouse` | Depend on the published version | The crates.io release is the one link, which is what lets files travel back to `ClickHouse/clickhouse-rs` without a reformat ([Stay close to upstream](#stay-close-to-upstream)) |
 
 ### Where this sits

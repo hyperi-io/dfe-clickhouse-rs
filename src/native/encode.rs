@@ -740,13 +740,8 @@ mod tests {
 
     #[test]
     fn encode_columns_rejects_trailing_rowbinary_bytes() {
-        // Regression: encode_columns previously processed columns.len()
-        // fields per row and silently ignored trailing RowBinary bytes.
-        // If a caller passes T=(id,name) with columns=[id], the encoder
-        // would silently drop name's bytes -- silent data loss on both
-        // HTTP `with_columns` and TCP `with_columns_tcp` dynamic ctors.
-        // Guard: after the inner per-column loop, the encoder must
-        // verify pos == row.len() and error if not.
+        // Trailing RowBinary bytes must be an error, because dropping them
+        // loses data when `columns` names fewer fields than a row holds.
         let rows = vec![vec![1u8, 2u8]]; // 2 bytes, but only 1 column declared
         let cols = vec![ColumnSchema {
             name: "x".to_string(),

@@ -43,7 +43,7 @@ pub struct RetryPolicy {
     /// Backoff before the 2nd attempt; doubles each attempt up to
     /// [`Self::max_backoff`], with jitter applied on top.
     pub initial_backoff: Duration,
-    /// Cap on a single backoff sleep, bounding the worst-case wait.
+    /// Cap on a backoff before its jitter, which can add as much again.
     pub max_backoff: Duration,
 }
 
@@ -412,14 +412,14 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let server = tokio::spawn(async move {
-            // Two handshakes: one per acquire.
+            // Two handshakes: one per acquire. Both sockets stay open.
+            let mut held = Vec::new();
             for _ in 0..2 {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
+                let (mut sock, _) = listener.accept().await.unwrap();
                 serve_one_handshake(&mut sock).await;
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                held.push(sock);
             }
+            held
         });
 
         let pool = Arc::new(
@@ -464,6 +464,6 @@ mod tests {
         result.expect("the second attempt succeeds on a fresh connection");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
-        let _ = server.await;
+        let _held = server.await.unwrap();
     }
 }

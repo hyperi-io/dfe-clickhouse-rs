@@ -12,8 +12,8 @@
 //! cargo run --features unified,dynamic --example quickstart
 //! ```
 //!
-//! It needs a server on `localhost:9000`, and replaces the table
-//! `quickstart_events` in the `default` database.
+//! It needs a server on `localhost:9000`, or wherever `CLICKHOUSE_ADDR` names,
+//! and replaces the table `quickstart_events` in the `default` database.
 
 use std::time::Duration;
 
@@ -22,7 +22,8 @@ use dfe_clickhouse::{TcpClient, UnifiedClient};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = UnifiedClient::Tcp(TcpClient::new("localhost:9000"));
+    let server = std::env::var("CLICKHOUSE_ADDR").unwrap_or_else(|_| "localhost:9000".into());
+    let client = UnifiedClient::Tcp(TcpClient::new(server));
     client
         .execute(
             "CREATE OR REPLACE TABLE quickstart_events
@@ -38,9 +39,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     for line in [
         r#"{"id": 1, "at": "2026-01-01T09:00:00Z", "tags": ["web"], "doc": {"user": {"name": "kim"}}}"#,
-        r#"{"id": 2, "at": 1767258060, "tags": [], "doc": {"status": 404}}"#,
+        r#"{"id": 2, "at": 1767258060, "tags": [], "doc": {"state": "open"}}"#,
     ] {
-        insert.write_map(&serde_json::from_str(line)?).await?;
+        let row: serde_json::Map<String, serde_json::Value> = serde_json::from_str(line)?;
+        insert.write_map(&row).await?;
     }
     println!("inserted {} rows", insert.end().await?);
 
