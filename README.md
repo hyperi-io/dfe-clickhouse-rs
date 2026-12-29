@@ -15,12 +15,12 @@ It sits beside the [`clickhouse`](https://crates.io/crates/clickhouse) crate and
 
 The last two work in the default build. The rest are [features](#features) you turn on.
 
-- Speaks the native protocol on port 9000, with a [connection pool, other servers to try and TLS](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/architecture.md#connecting).
-- Inserts [JSON rows](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/insert-formats.md) with no Rust struct for each table. The column types come from the table, and a [few types](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/type-support.md) aren't supported.
+- Speaks the native protocol on port 9000, with a [connection pool, other servers to try and TLS](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/unified-client.md#connecting).
+- Inserts [JSON rows](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/insert-formats.md) with no Rust struct for each table. The column types come from the table. A [few types](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/type-support.md) aren't supported.
 - Gives you [one client](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/unified-client.md) for queries and JSON inserts, over HTTP or native by config. Typed rows stay on `clickhouse::Client`.
-- Reads [`JSON`, `Variant` and `Dynamic` columns](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/type-support.md#semi-structured) as text.
+- Reads [`JSON`, `Variant` and `Dynamic` columns](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/type-support.md#semi-structured) as text. Some `Variant` and `Dynamic` values need a cast.
 - Tells you [whether a failed insert is worth sending again](https://github.com/hyperi-io/dfe-clickhouse-rs/blob/main/docs/unified-client.md#when-an-insert-fails), from the server's own error code.
-- Adds `ping` and `kill_query` to the [`clickhouse::Client`](https://docs.rs/dfe-clickhouse/latest/dfe_clickhouse/ext/index.html) you already use, and reads the server's code out of its errors.
+- Adds `ping` and `kill_query` to the [`clickhouse::Client`](https://docs.rs/dfe-clickhouse/latest/dfe_clickhouse/ext/index.html) you already use and reads the server's code out of its errors.
 
 ## Quick start
 
