@@ -48,6 +48,10 @@ use dfe_clickhouse::{Columns, TcpClient, UnifiedClient};
 /// Pinned, never `latest`: the wire format moves between server versions.
 const IMAGE_TAG: &str = "26.3.21.7";
 
+/// A release that closes the socket after refusing an INSERT's rows, which
+/// [`IMAGE_TAG`] does not.
+const CLOSING_IMAGE_TAG: &str = "26.8.66.20";
+
 /// Enough for the matrix, far below what an unbounded server would take.
 const CONTAINER_MEMORY_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 
@@ -178,14 +182,18 @@ async fn server() -> Server {
         await_ready(&server).await;
         return server;
     }
+    start_server(IMAGE_TAG).await
+}
 
+/// Start a server on the image `tag`, whatever server the environment names.
+async fn start_server(tag: &str) -> Server {
     // No log wait: the image writes one line to stdout and its trace to a
     // file, so no message on that stream marks readiness. Readiness is the
     // ping loop below; testcontainers' own `http_wait` would cost a reqwest
     // dependency for one poll.
     let (ca, cert, key) = mint_tls();
     let readable = |path: &str| CopyTargetOptions::new(path).with_mode(0o644);
-    let container = GenericImage::new("clickhouse/clickhouse-server", IMAGE_TAG)
+    let container = GenericImage::new("clickhouse/clickhouse-server", tag)
         .with_exposed_port(9000.tcp())
         .with_exposed_port(8123.tcp())
         .with_exposed_port(9440.tcp())
@@ -3334,6 +3342,67 @@ async fn a_rejected_insert_leaves_nothing_for_the_next_query_to_trip_on() {
     for answer in answers {
         assert!(matches!(answer.as_deref(), Ok([0])), "{answer:?}");
     }
+}
+
+/// The pool never hands a refused INSERT's connection, which the server is
+/// closing, to the next query.
+#[tokio::test]
+async fn a_refused_insert_s_connection_is_not_handed_out_again() {
+    use dfe_clickhouse::dynamic::DynamicSchemaCache;
+    use serde_json::json;
+
+    const ROUNDS: usize = 20;
+
+    require_docker!();
+    let _one = ONE_SERVER.acquire().await.unwrap();
+    let server = start_server(CLOSING_IMAGE_TAG).await;
+    let tcp = UnifiedClient::Tcp(
+        TcpClient::new(format!("{}:{}", server.host, server.native_port)).with_pool_size(1),
+    );
+    for ddl in [
+        "CREATE DATABASE IF NOT EXISTS wire",
+        "CREATE OR REPLACE TABLE wire.refused (j JSON) ENGINE = MergeTree ORDER BY tuple()",
+    ] {
+        tcp.execute(ddl).await.unwrap();
+    }
+
+    // One path named twice, which the server refuses while it reads the block.
+    let row = json!({ "j": { "a.b": 1, "a": { "b": 2 } } });
+    let cache = DynamicSchemaCache::new(Duration::from_secs(300));
+    let mut failed = Vec::new();
+    for round in 0..ROUNDS {
+        let refused = async {
+            let mut insert = tcp
+                .dynamic_insert("wire", "refused", std::sync::Arc::clone(&cache))
+                .await?;
+            insert.write_map(row.as_object().unwrap()).await?;
+            Ok::<_, dfe_clickhouse::Error>(insert.end().await?)
+        }
+        .await;
+        let next = tcp
+            .fetch_columns("SELECT count() AS c FROM wire.refused")
+            .await
+            .and_then(|c| c.get::<u64>("c"));
+        if refused
+            .as_ref()
+            .err()
+            .and_then(dfe_clickhouse::Error::server_code)
+            != Some(117)
+        {
+            failed.push(format!("round {round}: insert: {refused:?}"));
+        }
+        if !matches!(next.as_deref(), Ok([0])) {
+            failed.push(format!("round {round}: select: {next:?}"));
+        }
+    }
+
+    server.stop().await;
+    assert!(
+        failed.is_empty(),
+        "{} of {ROUNDS} rounds failed, first: {:?}",
+        failed.len(),
+        &failed[..failed.len().min(5)]
+    );
 }
 
 /// Write one `(n, v)` row through a dynamic insert that takes its schema from
